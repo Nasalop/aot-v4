@@ -16,7 +16,7 @@ def mov32(d, v):   # materialise a 32-bit constant into register name d (w form)
 def hashinfo(n):
     bits = max(4, (2 * n - 1).bit_length()); return bits, 32 - bits
 
-import os
+import os, re
 ICOUNT = os.environ.get('AOT_ICOUNT', '1') != '0'   # cheap executed-instruction / slow-path counters in the CPU struct, printed in the [perf] lines
 class Fn(Exception): pass   # not translated natively: use the C fallback
 
@@ -664,6 +664,38 @@ def pop_shadow(o, tag):
 CCN = {'e':'e','z':'e','ne':'ne','nz':'ne','b':'b','c':'b','nae':'b','ae':'ae','nb':'ae','nc':'ae','be':'be','na':'be','a':'a','nbe':'a','s':'s','ns':'ns','o':'o','no':'no','p':'p','pe':'p','np':'np','po':'np','l':'l','nge':'l','ge':'ge','nl':'ge','le':'le','ng':'le','g':'g','nle':'g'}
 HIST = {}
 HIST2 = {}
+_XR = re.compile(r'^(ldr|str) ([qdsw])(\d+), \[x27, #(\d+)\]$')
+_XB = re.compile(r'x27, #(1[2-9]\d|2[0-4]\d)\b')
+def xmm_regs(lines):
+    """XMM0-7 live in v16-v23 inside translated code: rewrite every struct access to a register op (the struct is synced around C calls, enter and exit)"""
+    out = []
+    for l in lines:
+        if 'x27' not in l or not _XB.search(l): out.append(l); continue
+        m = _XR.match(l)
+        if m:
+            op, c, n, off = m.group(1), m.group(2), m.group(3), int(m.group(4)); k = (off - 128) >> 4; r = (off - 128) & 15; K = 16 + k
+            if op == 'ldr':
+                if c == 'q' and r == 0: out.append('mov v%s.16b, v%d.16b' % (n, K))
+                elif c == 'd' and r == 0: out.append('fmov d%s, d%d' % (n, K))
+                elif c == 'd' and r == 8: out.append('mov d%s, v%d.d[1]' % (n, K))
+                elif c == 's' and r == 0: out.append('fmov s%s, s%d' % (n, K))
+                elif c == 's' and r % 4 == 0: out.append('mov s%s, v%d.s[%d]' % (n, K, r >> 2))
+                elif c == 'w' and r % 4 == 0: out.append('mov w%s, v%d.s[%d]' % (n, K, r >> 2))
+                else: raise Exception('xmm ' + l)
+            else:
+                if c == 'q' and r == 0: out.append('mov v%d.16b, v%s.16b' % (K, n))
+                elif c == 'd' and r == 0: out.append('mov v%d.d[0], v%s.d[0]' % (K, n))
+                elif c == 'd' and r == 8: out.append('mov v%d.d[1], v%s.d[0]' % (K, n))
+                elif c == 's' and r % 4 == 0: out.append('mov v%d.s[%d], v%s.s[0]' % (K, r >> 2, n))
+                elif c == 'w' and r % 4 == 0: out.append('mov v%d.s[%d], w%s' % (K, r >> 2, n))
+                else: raise Exception('xmm ' + l)
+            continue
+        m = re.match(r'^stp xzr, xzr, \[x27, #(\d+)\]$', l)
+        if m and (int(m.group(1)) - 128) % 16 == 0: out.append('movi v%d.2d, #0' % (16 + ((int(m.group(1)) - 128) >> 4))); continue
+        raise Exception('xmm struct access not rewritten: ' + l)
+    return out
+
+
 class Prog:
     """Builds the whole-program assembly text for a list of regions (each a list of basic blocks of capstone insns)."""
     def __init__(s, g, regions, live_out, flagrw, F5, cfun, special=None):
@@ -699,7 +731,7 @@ class Prog:
             sp, ld = sorted(gs[0]), sorted(gs[1])
             o.extend(['str x%d, [x27, #%d]' % (19 + k, 8 * k) for k in sp])
             if r or w or var: o.append('bl aot_a64_fl_store')
-            o.extend(['mov x0, x27'] + mov32('w1', i.address) + ['bl %s' % s.cfun(i, nd), 'mov w9, w0'])
+            o.append('bl aot_a64_xst'); o.extend(['mov x0, x27'] + mov32('w1', i.address) + ['bl %s' % s.cfun(i, nd), 'mov w9, w0']); o.append('bl aot_a64_xld')
             o.extend(['ldr w%d, [x27, #%d]' % (19 + k, 8 * k) for k in ld])
             if w or var: o.append('bl aot_a64_fl_load')
             return
@@ -707,7 +739,7 @@ class Prog:
         if i.mnemonic in ('mov', 'shl', 'add', 'sbb', 'shr', 'and', 'movsd'): k2 = i.mnemonic + ' ' + ','.join('%d/%d%s' % (o.type, o.size, ('s' if o.type == 3 and o.mem.segment else '')) for o in i.operands) + ' fl=' + ','.join(sorted(nd)); HIST2[k2] = HIST2.get(k2, 0) + 1
         o.extend(['stp x19, x20, [x27]', 'stp x21, x22, [x27, #16]', 'stp x23, x24, [x27, #32]', 'stp x25, x26, [x27, #48]'])
         if r or w or var or ctl: o.append('bl aot_a64_fl_store')
-        o.extend(['mov x0, x27'] + mov32('w1', i.address) + ['bl %s' % s.cfun(i, nd), 'mov w9, w0'])
+        o.append('bl aot_a64_xst'); o.extend(['mov x0, x27'] + mov32('w1', i.address) + ['bl %s' % s.cfun(i, nd), 'mov w9, w0']); o.append('bl aot_a64_xld')
         o.extend(['ldr w19, [x27]', 'ldr w20, [x27, #8]', 'ldr w21, [x27, #16]', 'ldr w22, [x27, #24]', 'ldr w23, [x27, #32]', 'ldr w24, [x27, #40]', 'ldr w25, [x27, #48]', 'ldr w26, [x27, #56]'])
         if w or var or ctl: o.append('bl aot_a64_fl_load')
         if ctl: o.extend(mov32('w10', i.address + i.size) + ['cmp w9, w10', 'b.ne .Lfs%x' % i.address])
@@ -728,7 +760,8 @@ class Prog:
         if mn in ('cmp', 'sub'): return CC.get(cc)
         if mn == 'add': return {'e': 'eq', 'ne': 'ne', 's': 'mi', 'ns': 'pl', 'o': 'vs', 'no': 'vc', 'l': 'lt', 'ge': 'ge', 'le': 'le', 'g': 'gt', 'b': 'hs', 'ae': 'lo'}.get(cc)
         return {'e': 'eq', 'ne': 'ne', 's': 'mi', 'ns': 'pl', 'l': 'lt', 'ge': 'ge', 'le': 'le', 'g': 'gt'}.get(cc)   # logic: CF=OF=0, ARM C/V are cleared too
-    def block(s, b, k, idx_next):
+    def block(s, b, k, idx_next): return xmm_regs(s._block(b, k, idx_next))
+    def _block(s, b, k, idx_next):
         o = []; i0 = b[0]; live = set(s.live_out[i0.address]); needs = []; lives = []
         for i in reversed(b):
             w, r, var = s.flagrw(i); lives.append(set(live))   # flags live after i
@@ -738,6 +771,8 @@ class Prog:
         o.extend(['.globl %s' % s.lbl(i0.address), '.hidden %s' % s.lbl(i0.address), '%s:' % s.lbl(i0.address)])
         nat = s.natblk.get(i0.address)
         if ICOUNT and len(b) < 4096: o.extend(['ldr x10, [x27, #848]', 'add x10, x10, #%d' % len(b), 'str x10, [x27, #848]'])   # per-thread count of executed x86 instructions
+        bk = s.bc.get(i0.address) if getattr(s, 'bc', None) else None
+        if bk is not None: o.extend(['adrp x10, aot_bc+%d' % (8 * bk), 'ldr x11, [x10, #:lo12:aot_bc+%d]' % (8 * bk), 'add x11, x11, #1', 'str x11, [x10, #:lo12:aot_bc+%d]' % (8 * bk)])   # profile build: per-block execution count (aot_heat.txt)
         if nat: s.fb_ctl(o, i0, set(s.F5)); return o
         B = Blk(None, None, s.sh, '%x' % i0.address)
         last = b[-1]; lm = last.mnemonic.split()[-1]
@@ -885,11 +920,15 @@ def core_asm(prog, nregions):
          # shadow return ring: 8KB at a 16KB-aligned base below the frame, old sp kept just above it; entry 0 is a sentinel (guest 0 -> aot_a64_slow)
          'mov x10, sp', 'sub x10, x10, #0x2000', 'sub x10, x10, #64', 'and x10, x10, #0xffffffffffffc000', 'mov x11, sp', 'str x11, [x10, #0x2000]', 'adr x12, aot_a64_slow', 'stp xzr, x12, [x10]',
          'add x29, x10, #16', 'sub sp, x10, #64',
-         'ldr w19, [x27]', 'ldr w20, [x27, #8]', 'ldr w21, [x27, #16]', 'ldr w22, [x27, #24]', 'ldr w23, [x27, #32]', 'ldr w24, [x27, #40]', 'ldr w25, [x27, #48]', 'ldr w26, [x27, #56]', 'bl aot_a64_fl_load', 'b aot_a64_slow',
+         'ldr w19, [x27]', 'ldr w20, [x27, #8]', 'ldr w21, [x27, #16]', 'ldr w22, [x27, #24]', 'ldr w23, [x27, #32]', 'ldr w24, [x27, #40]', 'ldr w25, [x27, #48]', 'ldr w26, [x27, #56]', 'bl aot_a64_fl_load', 'bl aot_a64_xld', 'b aot_a64_slow',
          '.globl aot_a64_exit', '.hidden aot_a64_exit', 'aot_a64_exit:',
-         'stp x19, x20, [x27]', 'stp x21, x22, [x27, #16]', 'stp x23, x24, [x27, #32]', 'stp x25, x26, [x27, #48]', 'bl aot_a64_fl_store', 'mov w0, w9',
+         'stp x19, x20, [x27]', 'stp x21, x22, [x27, #16]', 'stp x23, x24, [x27, #32]', 'stp x25, x26, [x27, #48]', 'bl aot_a64_fl_store', 'bl aot_a64_xst', 'mov w0, w9',
          'and x10, x29, #0xffffffffffffc000', 'ldr x10, [x10, #0x2000]', 'mov sp, x10',
          'ldp x27, x28, [sp, #80]', 'ldp x25, x26, [sp, #64]', 'ldp x23, x24, [sp, #48]', 'ldp x21, x22, [sp, #32]', 'ldp x19, x20, [sp, #16]', 'ldp x29, x30, [sp], #96', 'ret',
+         '.globl aot_a64_xst', '.hidden aot_a64_xst', 'aot_a64_xst:',
+         'stp q16, q17, [x27, #128]', 'stp q18, q19, [x27, #160]', 'stp q20, q21, [x27, #192]', 'stp q22, q23, [x27, #224]', 'ret',
+         '.globl aot_a64_xld', '.hidden aot_a64_xld', 'aot_a64_xld:',
+         'ldp q16, q17, [x27, #128]', 'ldp q18, q19, [x27, #160]', 'ldp q20, q21, [x27, #192]', 'ldp q22, q23, [x27, #224]', 'ret',
          '.globl aot_a64_fl_store', '.hidden aot_a64_fl_store', 'aot_a64_fl_store:',
          'and w0, w28, #1', 'strb w0, [x27, #%d]' % OFF, 'ubfx w0, w28, #6, #1', 'strb w0, [x27, #%d]' % (OFF + 1), 'ubfx w0, w28, #7, #1', 'strb w0, [x27, #%d]' % (OFF + 2),
          'ubfx w0, w28, #11, #1', 'strb w0, [x27, #%d]' % (OFF + 3), 'ubfx w0, w28, #2, #1', 'strb w0, [x27, #%d]' % (OFF + 4), 'ret',
@@ -901,11 +940,12 @@ def core_asm(prog, nregions):
          '.Lsl_loop:', 'add x11, x13, x10, lsl #4', 'ldr w12, [x11]', 'cbz w12, .Lsl_miss', 'cmp w12, w9', 'b.eq .Lsl_hit', 'add w10, w10, #1', 'and w10, w10, #%d' % mask, 'b .Lsl_loop',
          '.Lsl_hit:', 'ldr x12, [x11, #8]', 'br x12',
          '.Lsl_miss:', 'str x9, [sp, #-16]!', 'stp x19, x20, [x27]', 'stp x21, x22, [x27, #16]', 'stp x23, x24, [x27, #32]', 'stp x25, x26, [x27, #48]',
-         'mov x0, x27', 'mov w1, w9', 'bl aot_a64_imp_c',
+         'bl aot_a64_xst', 'mov x0, x27', 'mov w1, w9', 'bl aot_a64_imp_c', 'bl aot_a64_xld',
          'ldr w19, [x27]', 'ldr w20, [x27, #8]', 'ldr w21, [x27, #16]', 'ldr w22, [x27, #24]', 'ldr w23, [x27, #32]', 'ldr w24, [x27, #40]', 'ldr w25, [x27, #48]', 'ldr w26, [x27, #56]',
          'ldr x9, [sp], #16', 'cbz w0, aot_a64_exit', 'mov w9, w0',
-         # an imported/untranslated callee was run by the host and "returned" to w9: drop its call's shadow entry (the top one, if it is for exactly this return address)
-         'sub x10, x29, #16', 'mov x11, x29', 'bfi x11, x10, #0, #13', 'ldr w12, [x11]', 'cmp w12, w9', 'csel x29, x11, x29, eq', 'b aot_a64_slow',
+         # the host ran an imported/untranslated callee and "returned" to w9: take the shadow ring's matching entry so this return is a predicted ret, not a hash dispatch
+         'b aot_a64_retpop',
+         '.globl aot_a64_retpop', '.hidden aot_a64_retpop', 'aot_a64_retpop:', 'sub x10, x29, #16', 'bfi x29, x10, #0, #13', 'ldp x0, x1, [x29]', 'cmp w0, w9', 'b.ne aot_a64_retmiss', 'ret x1',
          # indirect call that missed the inline probe: x30 (after the bl at the call site) becomes the host return address of the shadow entry just pushed
          '.globl aot_a64_slowc', '.hidden aot_a64_slowc', 'aot_a64_slowc:', 'sub x11, x29, #8', 'mov x10, x29', 'bfi x10, x11, #0, #13', 'str x30, [x10]', 'b aot_a64_slow',
          # ret whose shadow entry did not match (non-local return, longjmp, stale entries): look a few entries down, never past the ring base; else plain dispatch
@@ -942,4 +982,12 @@ def peep(lines):
                 else: inv = {'tbz': 'tbnz', 'tbnz': 'tbz', 'cbz': 'cbnz', 'cbnz': 'cbz'}[l.split(' ', 1)[0]] + ' ' + l.split(' ', 1)[1].rsplit(' ', 1)[0] + ' ' + nxt[2:]
                 if inv: out.extend([inv, lines[i + 3]]); i += 4; continue
         out.append(l); i += 1
-    return out
+    # a `b L_x` whose target is the very next thing emitted (only labels/directives in between) is a no-op taken branch: drop it
+    res = []; m = len(out)
+    for k, l in enumerate(out):
+        if l.startswith('b L_'):
+            j = k + 1; t = l[2:] + ':'
+            while j < m and out[j] != t and (out[j].startswith('.') or out[j].endswith(':')): j += 1
+            if j < m and out[j] == t: continue
+        res.append(l)
+    return res
