@@ -92,6 +92,12 @@ void *aot_low_map(size_t n, uint64_t hint) {
   }
   pthread_mutex_unlock(&map_mu);
   if (p == MAP_FAILED || (uint64_t)p + n > 0x100000000ULL) { if (p != MAP_FAILED) munmap(p, n); return NULL; }
+#ifdef MADV_HUGEPAGE
+  if (n >= (4u << 20)) {   /* big guest heaps: ask for transparent huge pages on the 2 MB-aligned interior (fewer TLB misses; ignored where THP is off) */
+    uint64_t a = ((uint64_t)p + 0x1FFFFFULL) & ~0x1FFFFFULL, e = ((uint64_t)p + n) & ~0x1FFFFFULL;
+    if (e > a) madvise((void *)a, e - a, MADV_HUGEPAGE);
+  }
+#endif
   return p;
 }
 static int cls(size_t n) { int k = 5; while (((size_t)1 << k) < n + 16) k++; return k; }
