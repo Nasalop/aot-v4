@@ -1360,13 +1360,34 @@ def emit_a64(rec, g, regions, owner, live_out, outdir, regions_per_file):
         with open(fn, 'w', encoding='utf-8') as out: out.write(text)
         files.append(fn)
     put(a64gen.to_c(a64gen.core_asm(prog, len(regions))))
-    for r0 in range(0, len(regions), regions_per_file):
-        lines = ['.text', '.balign 4']
-        for reg in regions[r0:r0 + regions_per_file]:
-            for bi, b in enumerate(reg):
-                bl = prog.block(b, 0, None)
-                if lines and lines[-1].startswith('b L_') and bl and bl[0:3][-1] == 'L_%x:' % b[0].address and lines[-1] == 'b L_%x' % b[0].address: lines.pop()
-                lines.extend(bl)
+    allb = [b for reg in regions for b in reg]
+    # ---- profile-guided layout: pgo/heat.txt ("hexaddr count" per block, written by the game as aot_heat.txt) puts the hot blocks together; without it the build counts block executions ----
+    heat = {}; hp = os.environ.get('AOT_HEAT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'pgo', 'heat.txt')
+    if os.path.exists(hp):
+        for ln in open(hp):
+            q = ln.split()
+            if len(q) == 2:
+                try: heat[int(q[0], 16)] = heat.get(int(q[0], 16), 0) + int(q[1])
+                except ValueError: pass
+    prog.bc = None if heat else {b[0].address: k for k, b in enumerate(allb)}
+    blines = {}
+    for b in allb: blines[b[0].address] = '\n'.join(prog.block(b, 0, None))   # one string per block: a list of millions of line objects costs several GB
+    hot = set()
+    if heat:
+        tot = sum(heat.get(b[0].address, 0) * len(b) for b in allb); acc = 0
+        for b in sorted(allb, key=lambda b: -heat.get(b[0].address, 0) * len(b)):
+            w = heat.get(b[0].address, 0) * len(b)
+            if w <= 0 or acc >= 0.995 * tot: break
+            hot.add(b[0].address); acc += w
+        print('[pgo] %d of %d blocks are hot (99.5%% of the %d M executed instructions)' % (len(hot), len(allb), tot // 1000000))
+        hb = [b for b in allb if b[0].address in hot]; cb = [b for b in allb if b[0].address not in hot]
+        groups = [(hb[i:i + 4000], False) for i in range(0, len(hb), 4000)] + [(cb[i:i + 4000], True) for i in range(0, len(cb), 4000)]
+    else:
+        per = max(1, sum(len(r) for r in regions[:regions_per_file]))
+        groups = [(allb[i:i + per], False) for i in range(0, len(allb), per)]
+    for blks, cold in groups:
+        lines = ['.section .text.unlikely.aot,"ax",@progbits' if cold else '.text', '.balign 4']
+        lines.extend('\n'.join(blines.pop(b[0].address) for b in blks).split('\n'))
         put(a64gen.to_c(a64gen.peep(lines)))
     items = sorted(ufs.items()); k = 0
     for u0 in range(0, len(items), 4000):
@@ -1374,6 +1395,8 @@ def emit_a64(rec, g, regions, owner, live_out, outdir, regions_per_file):
     tab = ['#include "aot_runtime.h"']
     tab += ['uint64_t region_%d(CPU*,uint64_t);' % k for k in range(len(regions))]
     tab.append('const int aot_is_pe32=1;'); tab.append('const int aot_backend_a64=1;')
+    if prog.bc: tab.append('uint64_t aot_bc[%d] __attribute__((aligned(64))); const int aot_bc_n=%d; const uint32_t aot_bc_addr[]={%s};' % (len(allb), len(allb), ','.join('0x%x' % b[0].address for b in allb)))
+    else: tab.append('uint64_t aot_bc[1]; const int aot_bc_n=0; const uint32_t aot_bc_addr[]={0};')
     tab.append('const uint64_t aot_image_base=0x%xULL, aot_entry=0x%xULL, aot_image_hash=0x%xULL; const int aot_nregions=%d;' % (rec.base, rec.entry, rec.image_hash, len(regions)))
     tab.append('const uint64_t aot_region_lo[]={%s};' % ','.join('0x%xULL' % r[0][0].address for r in regions))
     tab.append('const uint64_t aot_region_hi[]={%s};' % ','.join('0x%xULL' % (r[-1][-1].address + r[-1][-1].size) for r in regions))
