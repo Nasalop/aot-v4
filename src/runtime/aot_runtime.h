@@ -28,11 +28,13 @@ typedef struct {
   uint8_t cf, zf, sf, of, pf, df;
   aot_f80 fst[8]; uint16_t fcw, fsw; uint8_t ftop;
   uint64_t hs_lo;   /* host-call mode: lowest host stack address a guest call may still nest into; ~0 = mode off (see HC_OK) */
+  uint64_t pf_ic, pf_slow, pf_rmiss;   /* ARM64 backend counters: x86 instructions executed, slow-path dispatches, shadow-return mismatches (see a64gen.py ICOUNT) */
 } CPU;
 #if defined(__aarch64__)
 /* The ARM64 assembly backend (src/transpiler/a64gen.py) addresses these fields by constant offset. */
 _Static_assert(__builtin_offsetof(CPU, x) == 128 && __builtin_offsetof(CPU, cf) == 760 && __builtin_offsetof(CPU, zf) == 761 && __builtin_offsetof(CPU, sf) == 762 &&
                __builtin_offsetof(CPU, of) == 763 && __builtin_offsetof(CPU, pf) == 764, "CPU layout changed: update OFF/XOFF in a64gen.py");
+_Static_assert(__builtin_offsetof(CPU, pf_ic) == 848 && __builtin_offsetof(CPU, pf_slow) == 856 && __builtin_offsetof(CPU, pf_rmiss) == 864, "CPU counters moved: update ICOUNT offsets in a64gen.py");
 #endif
 #ifdef AOT_FT
 /* Translated regions keep the x87 stack-top in a register (ft), loaded in DECL_STATE and stored in SAVES: it used to be read-modify-written in the CPU struct by every
