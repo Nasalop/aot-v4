@@ -16,6 +16,8 @@ def mov32(d, v):   # materialise a 32-bit constant into register name d (w form)
 def hashinfo(n):
     bits = max(4, (2 * n - 1).bit_length()); return bits, 32 - bits
 
+import os
+ICOUNT = os.environ.get('AOT_ICOUNT', '1') != '0'   # cheap executed-instruction / slow-path counters in the CPU struct, printed in the [perf] lines
 class Fn(Exception): pass   # not translated natively: use the C fallback
 
 class Blk:
@@ -735,6 +737,7 @@ class Prog:
         needs.reverse(); lives.reverse()
         o.extend(['.globl %s' % s.lbl(i0.address), '.hidden %s' % s.lbl(i0.address), '%s:' % s.lbl(i0.address)])
         nat = s.natblk.get(i0.address)
+        if ICOUNT and len(b) < 4096: o.extend(['ldr x10, [x27, #848]', 'add x10, x10, #%d' % len(b), 'str x10, [x27, #848]'])   # per-thread count of executed x86 instructions
         if nat: s.fb_ctl(o, i0, set(s.F5)); return o
         B = Blk(None, None, s.sh, '%x' % i0.address)
         last = b[-1]; lm = last.mnemonic.split()[-1]
@@ -893,7 +896,7 @@ def core_asm(prog, nregions):
          '.globl aot_a64_fl_load', '.hidden aot_a64_fl_load', 'aot_a64_fl_load:',
          'ldrb w28, [x27, #%d]' % OFF, 'ldrb w0, [x27, #%d]' % (OFF + 1), 'ldrb w1, [x27, #%d]' % (OFF + 2), 'ldrb w2, [x27, #%d]' % (OFF + 3), 'ldrb w3, [x27, #%d]' % (OFF + 4),
          'bfi w28, w0, #6, #1', 'bfi w28, w1, #7, #1', 'bfi w28, w2, #11, #1', 'bfi w28, w3, #2, #1', 'ret',
-         '.globl aot_a64_slow', '.hidden aot_a64_slow', 'aot_a64_slow:']
+         '.globl aot_a64_slow', '.hidden aot_a64_slow', 'aot_a64_slow:'] + (['ldr x10, [x27, #856]', 'add x10, x10, #1', 'str x10, [x27, #856]'] if ICOUNT else [])
     o += mov32('w10', prog.mulc) + ['mul w10, w9, w10', 'lsr w10, w10, #%d' % sh, 'adrp x13, aot_a64_tab',
          '.Lsl_loop:', 'add x11, x13, x10, lsl #4', 'ldr w12, [x11]', 'cbz w12, .Lsl_miss', 'cmp w12, w9', 'b.eq .Lsl_hit', 'add w10, w10, #1', 'and w10, w10, #%d' % mask, 'b .Lsl_loop',
          '.Lsl_hit:', 'ldr x12, [x11, #8]', 'br x12',
@@ -906,7 +909,7 @@ def core_asm(prog, nregions):
          # indirect call that missed the inline probe: x30 (after the bl at the call site) becomes the host return address of the shadow entry just pushed
          '.globl aot_a64_slowc', '.hidden aot_a64_slowc', 'aot_a64_slowc:', 'sub x11, x29, #8', 'mov x10, x29', 'bfi x10, x11, #0, #13', 'str x30, [x10]', 'b aot_a64_slow',
          # ret whose shadow entry did not match (non-local return, longjmp, stale entries): look a few entries down, never past the ring base; else plain dispatch
-         '.globl aot_a64_retmiss', '.hidden aot_a64_retmiss', 'aot_a64_retmiss:', 'tst x29, #0x1fff', 'b.ne .Lrm_go', 'add x29, x29, #16', 'b aot_a64_slow',
+         '.globl aot_a64_retmiss', '.hidden aot_a64_retmiss', 'aot_a64_retmiss:'] + (['ldr x10, [x27, #864]', 'add x10, x10, #1', 'str x10, [x27, #864]'] if ICOUNT else []) + ['tst x29, #0x1fff', 'b.ne .Lrm_go', 'add x29, x29, #16', 'b aot_a64_slow',
          '.Lrm_go:', 'mov x12, x29', 'mov w10, #32',
          '.Lrm_l:', 'sub x11, x29, #16', 'bfi x29, x11, #0, #13', 'ldp x0, x1, [x29]', 'cbz w0, .Lrm_f', 'cmp w0, w9', 'b.eq .Lrm_h', 'tst x29, #0x1fff', 'b.eq .Lrm_f', 'subs w10, w10, #1', 'b.ne .Lrm_l',
          '.Lrm_f:', 'mov x29, x12', 'b aot_a64_slow', '.Lrm_h:', 'ret x1']
