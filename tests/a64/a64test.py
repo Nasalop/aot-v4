@@ -116,7 +116,7 @@ def build_arm(case, insns):
         for k, i in enumerate(insns):
             try: B.ins(i, nd if k == len(insns) - 1 else set(F5))
             except a64gen.Fn: return None
-        lines = B.o + ['b aot_a64_exit']
+        lines = a64gen.xmm_regs(B.o) + ['b aot_a64_exit']
     else:
         live = set(F5) if case.live is None else set(case.live)
         blk = insns
@@ -176,6 +176,7 @@ def run_case(case, ntrials, seed0, verbose=False):
             cpu[FTOP] = (8 - case.fpdepth) & 7
             for k in range(case.fpdepth): cpu[FST + 8 * ((((8 - case.fpdepth) & 7) + k) & 7):FST + 8 * ((((8 - case.fpdepth) & 7) + k) & 7) + 8] = struct.pack('<d', st[k])
         ua.mem_write(CPU_A, bytes(cpu))
+        for k in range(8): ua.reg_write(UC_ARM64_REG_Q16 + k, int.from_bytes(xm[k], 'little'))   # XMM0-7 live in v16-v23
         if case.fpu: ua.mem_map(0x7f0000, 0x1000) if False else None
         # the x86 run preloaded 0x7f0000 only on its own side; mirror page contents for the arm side
         if case.fpu:
@@ -218,7 +219,7 @@ def run_case(case, ntrials, seed0, verbose=False):
         if any(x in case.text for x in ('xmm',)) or case.fpu:
             cpua = bytes(ua.mem_read(CPU_A, 0x400))
             for k in range(8):
-                xx = int(uc.reg_read(UC_X86_REG_XMM0 + k)).to_bytes(16, 'little'); aa = cpua[XOFF + 16 * k:XOFF + 16 * k + 16]
+                xx = int(uc.reg_read(UC_X86_REG_XMM0 + k)).to_bytes(16, 'little'); aa = int(ua.reg_read(UC_ARM64_REG_Q16 + k)).to_bytes(16, 'little')
                 if xx != aa and not nan_equal(xx, aa): errs.append('xmm%d arm=%s x86=%s' % (k, aa.hex(), xx.hex())); break
         if case.fpu:
             cpua = bytes(ua.mem_read(CPU_A, 0x400)); top_a = cpua[FTOP]
