@@ -98,7 +98,7 @@ static void hw_init(void) {
   }
   ioctl(hw_fd[0], PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP); ioctl(hw_fd[0], PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
 }
-extern void aot_imp_top_report(void); extern uint64_t aot_imp_total(void); extern void aot_cpu_counters(uint64_t o[3]);
+extern void aot_heat_dump(void); extern void aot_imp_top_report(void); extern uint64_t aot_imp_total(void); extern void aot_cpu_counters(uint64_t o[3]);
 static void hw_report(void) {
   static uint64_t p_fr; static uint64_t p_wall, p_run, p_wait, p_slices, p_en, p_ru, p_hw[6]; static struct rusage p_ru_s; static int base;
   if (!hw_init_done) hw_init();
@@ -127,6 +127,7 @@ static void hw_report(void) {
       dins / 1e6, fr > 0 ? dins / fr / 1e6 : 0.0, khz > 0 ? (double)khz * 1e3 * (r / 1e3) / dins : 0.0, khz / 1000, (unsigned long long)(c3[1] - pc3[1]), (unsigned long long)(c3[2] - pc3[2]), (unsigned long long)aot_imp_total());
     memcpy(pc3, c3, sizeof c3); }
   aot_imp_top_report();
+  { static int hn; if (++hn % 20 == 0) aot_heat_dump(); }
   p_wall = wall; p_run = run; p_wait = wait; p_slices = slices; p_ru_s = ru; p_en = en; p_ru = rn; memcpy(p_hw, hv, sizeof hv);
 }
 static uint64_t pf_proxy_ticks, pf_calls, pf_if_calls[64], pf_if_ticks[64];
@@ -447,16 +448,24 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
     uint64_t pd = iv[1]; uint32_t sz = (uint32_t)iv[2]; int pred = o->qtype != 2;   /* predicate: BOOL FALSE = not occluded; occlusion: a large sample count */
     if (pd && sz >= 8) *(uint64_t *)(uintptr_t)pd = pred ? 0 : 1000000; else if (pd && sz >= 4) *(uint32_t *)(uintptr_t)pd = pred ? 0 : 1000000;
     hr = 0; r = 0; }
+  if (is_gd && hr == 1 && (o->qtype == 3 || o->qtype == 4 || o->qtype == 5 || o->qtype == 7)) {   /* TIMESTAMP, TIMESTAMP_DISJOINT, PIPELINE_STATISTICS, SO_STATISTICS: profiling data, never worth a GPU wait; answer now with CPU time / zeros */
+    uint64_t pd = iv[1]; uint32_t sz = (uint32_t)iv[2];
+    if (pd && sz) {
+      memset((void *)(uintptr_t)pd, 0, sz);
+      if (o->qtype == 3 && sz >= 8) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); *(uint64_t *)(uintptr_t)pd = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+      if (o->qtype == 4 && sz >= 8) *(uint64_t *)(uintptr_t)pd = 1000000000ull;   /* frequency 1 GHz, Disjoint = FALSE */
+    }
+    hr = 0; r = 0; }
   if (is_gd && hr == 1 && g_hdev && g_flush_slot >= 0) {   /* S_FALSE on an event/timestamp query: submit once, then wait for the GPU HERE (short host sleeps) instead of bouncing back to the guest's SwitchToThread spin */
     uint64_t fi[1] = { (uint64_t)(uintptr_t)g_hdev }; float z[4] = { 0 }; hcall(g_hdev, g_flush_slot, fi, 1, z);
     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) { r = hcall(o->host, slot, iv, ni, fv); hr = (uint32_t)r; if (hr != 1) break;
-      clock_gettime(CLOCK_MONOTONIC, &t1); if ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 >= 40) break;
+      clock_gettime(CLOCK_MONOTONIC, &t1); if ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 >= 4) break;   /* event query: cap the wait at 4 ms */
       usleep(100); }
     __atomic_add_fetch(&aot_ns[1], px_now_ns() - ((uint64_t)t0.tv_sec * 1000000000ull + (uint64_t)t0.tv_nsec), __ATOMIC_RELAXED); }
-  if (is_gd && hr == 1) {   /* still not ready after 40 ms: report it finished so the game cannot stall forever (BOOL/UINT64 = 1) */
+  if (is_gd && hr == 1) {   /* still not ready after 4 ms: report it finished so the game cannot stall forever (BOOL/UINT64 = 1) */
     uint64_t pd = iv[1]; uint32_t sz = (uint32_t)iv[2]; if (pd && sz >= 8) *(uint64_t *)(uintptr_t)pd = 1; else if (pd && sz >= 4) *(uint32_t *)(uintptr_t)pd = 1;
-    static int warned; if (!warned++) fprintf(stderr, "[dxvk] GPU query still not ready after 40 ms: reporting it as finished (result 1)\n");
+    static int warned; if (!warned++) fprintf(stderr, "[dxvk] GPU query still not ready after 4 ms: reporting it as finished (result 1)\n");
     hr = 0; r = 0; } if (m->ret && (int32_t)hr < 0) {
     fprintf(stderr, "[dxvk] %s::%s FAILED hr=%#x args:", pi->name, m->name, hr);
     for (int i = 0; i < m->n && i < 6; i++) { uint32_t a = A(i + 1); fprintf(stderr, " %#x", a);
