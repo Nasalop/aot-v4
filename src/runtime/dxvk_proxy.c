@@ -98,8 +98,9 @@ static void hw_init(void) {
   }
   ioctl(hw_fd[0], PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP); ioctl(hw_fd[0], PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
 }
+extern void aot_imp_top_report(void); extern uint64_t aot_imp_total(void); extern void aot_cpu_counters(uint64_t o[3]);
 static void hw_report(void) {
-  static uint64_t p_wall, p_run, p_wait, p_slices, p_en, p_ru, p_hw[6]; static struct rusage p_ru_s; static int base;
+  static uint64_t p_fr; static uint64_t p_wall, p_run, p_wait, p_slices, p_en, p_ru, p_hw[6]; static struct rusage p_ru_s; static int base;
   if (!hw_init_done) hw_init();
   if ((int)syscall(SYS_gettid) != hw_tid) return;   /* only the thread that made the first proxy call (the game thread) */
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t wall = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
@@ -120,6 +121,12 @@ static void hw_report(void) {
       for (int k = 3; k < 6; k++) if (hw_fd[k] >= 0) fprintf(stderr, ", %s %.2f", hw_nm[k], ki > 0 ? (double)d[k] / ki : 0.0);
       fprintf(stderr, " (counted %.0f%% of the time)\n", 100.0 * (double)dr / (double)(de ? de : 1)); }
   }
+  { static uint64_t pc3[3]; uint64_t c3[3]; aot_cpu_counters(c3); double dins = (double)(c3[0] - pc3[0]), fr = (double)(aot_frames - p_fr); p_fr = aot_frames;
+    static int i3; if (!i3) { i3 = 1; dins = 0; }
+    if (dins > 0) fprintf(stderr, "[perf]   guest: %.1f M x86 instr/s (%.2f M per frame), %.2f CPU cycles per x86 instr at %ld MHz | slow-path dispatches %llu/s, return-stack mismatches %llu/s, imports %llu/s\n",
+      dins / 1e6, fr > 0 ? dins / fr / 1e6 : 0.0, khz > 0 ? (double)khz * 1e3 * (r / 1e3) / dins : 0.0, khz / 1000, (unsigned long long)(c3[1] - pc3[1]), (unsigned long long)(c3[2] - pc3[2]), (unsigned long long)aot_imp_total());
+    memcpy(pc3, c3, sizeof c3); }
+  aot_imp_top_report();
   p_wall = wall; p_run = run; p_wait = wait; p_slices = slices; p_ru_s = ru; p_en = en; p_ru = rn; memcpy(p_hw, hv, sizeof hv);
 }
 static uint64_t pf_proxy_ticks, pf_calls, pf_if_calls[64], pf_if_ticks[64];
@@ -580,6 +587,7 @@ static int init_dxvk(void) {
      explicitly instead of inheriting whatever cwd we were started with. overwrite=0 keeps a user override. */
   { char cd[512]; if (getcwd(cd, sizeof cd)) setenv("DXVK_STATE_CACHE_PATH", cd, 0); }
   setenv("DXVK_STATE_CACHE", "1", 0);
+  { char cd[512]; if (getcwd(cd, sizeof cd)) setenv("DXVK_SHADER_CACHE_PATH", cd, 0); }   /* DXVK 3.x warned "No path found for shader cache": every pipeline was recompiled each run (the 6-16 fps hitches) */
   g_win = aot_present_window(); if (!g_win) { fprintf(stderr, "[dxvk] no Android window yet\n"); return -1; }
   { char b[32]; snprintf(b, sizeof b, "%llx", (unsigned long long)(uintptr_t)g_win); setenv("AOT_ANDROID_WINDOW", b, 1); }
   turnip_setup();
