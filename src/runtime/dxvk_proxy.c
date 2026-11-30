@@ -1,9 +1,13 @@
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 /* PE32 guest -> 64-bit DXVK D3D10/DXGI proxy. Guest COM objects are PX wrappers whose vtable thunks (generated from the DXVK headers,
    d3d10_proxy_gen.inc) convert the guest stdcall frame (32-bit values, 32-bit pointers, 32-bit-layout structs) into a call on the real
    host COM object loaded from libdxvk_*.so. Guest memory is identity-mapped below 4 GB, so POD pointers pass through unchanged. */
 #include "shims.h"
+extern void *aot_present_window(void);
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -360,7 +364,16 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
      one choice; advertising a normal mode list lets a lower resolution be picked, and DXVK scales that backbuffer
      up to the surface when presenting. Any other slot still goes to the real DXGI. */
   if (pi == &PIS[6] && (slot == 8 || slot == 9)) {
-    static const uint16_t dm[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1152, 864 }, { 1280, 720 }, { 1280, 800 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 } };
+    static uint16_t dm[12][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1152, 864 }, { 1280, 720 }, { 1280, 800 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 } };
+    static int dn = 10, dnat;
+#ifdef __ANDROID__
+    if (!dnat) {   /* also offer the phone's own resolution, so the game can render at the screen's real shape instead of a 16:9 frame that gets stretched */
+      dnat = 1; void *w_ = aot_present_window();
+      if (w_) { int a = ANativeWindow_getWidth(w_), b = ANativeWindow_getHeight(w_); uint16_t W_ = (uint16_t)(a > b ? a : b), H_ = (uint16_t)(a > b ? b : a); int have = 0;
+        for (int i = 0; i < dn; i++) if (dm[i][0] == W_ && dm[i][1] == H_) have = 1;
+        if (!have && W_ >= 640 && H_ >= 480 && dn < 12) { dm[dn][0] = W_; dm[dn][1] = H_; dn++; } }
+    }
+#endif
     if (slot == 9) {   /* FindClosestMatchingMode(want, *got, unused): echo the requested mode, so a size that is not the surface's is still accepted */
       const uint8_t *want = (const uint8_t *)(uintptr_t)A(1); uint8_t *got = (uint8_t *)(uintptr_t)A(2);
       if (want && got) { memcpy(got, want, 28); if (!LD(uint32_t, got + 8)) { ST(uint32_t, got + 8, 60); ST(uint32_t, got + 12, 1); } }
@@ -369,7 +382,7 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
     uint32_t fmt = A(1), *cnt = (uint32_t *)(uintptr_t)A(3), out = A(4);
     if (!cnt) return 0x80070057u;   /* E_INVALIDARG */
     if (fmt != 28 && fmt != 87 && fmt != 24 && fmt != 10) { *cnt = 0; return 0; }   /* only 32-bit RGB scanout formats */
-    uint32_t n = (uint32_t)(sizeof dm / sizeof dm[0]);
+    uint32_t n = (uint32_t)dn;
     if (!out) { *cnt = n; return 0; }
     uint32_t k = *cnt < n ? *cnt : n;
     for (uint32_t i = 0; i < k; i++) {   /* DXGI_MODE_DESC: 28 bytes */
