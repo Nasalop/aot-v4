@@ -323,15 +323,19 @@ static int rt_enabled(void) {
   fprintf(stderr, "[gfx] render thread: %s\n", on ? "on (D3D draws, binds and clears are replayed on a second thread)" : "off");
   rt_state = on; return on;
 }
-static uint32_t rt_since, rt_nd, rt_ncmd; static int rt_inline;   /* adaptive: commands queued per forced wait, and a countdown of calls to run inline */
+static uint32_t rt_since, rt_nd, rt_ncmd; static int rt_inline, rt_thrash;
 static void rt_drain(void) {
   if (__atomic_load_n(&rq_t, __ATOMIC_ACQUIRE) == __atomic_load_n(&rq_h, __ATOMIC_ACQUIRE)) return;
   int i = 0;
-  while (__atomic_load_n(&rq_t, __ATOMIC_ACQUIRE) != __atomic_load_n(&rq_h, __ATOMIC_ACQUIRE)) { if (++i < 20000) __asm__ volatile("yield"); else sched_yield(); }
-  /* If the game forces a wait after only a few queued calls, the hand-off costs more than the overlap gains: run inline for a while, then look again. */
+  while (__atomic_load_n(&rq_t, __ATOMIC_ACQUIRE) != __atomic_load_n(&rq_h, __ATOMIC_ACQUIRE)) { if (++i < 2000) __asm__ volatile("yield"); else usleep(50); }
+  /* If the game forces a wait after only a few queued calls, the hand-off costs more than the overlap gains. */
   rt_nd++; rt_ncmd += rt_since; rt_since = 0;
   if (rt_nd >= 400) { uint32_t avg = rt_ncmd / rt_nd; rt_nd = rt_ncmd = 0;
-    if (avg < 10) { rt_inline = 40000; fprintf(stderr, "[gfx] render thread: only %u calls per forced wait, running D3D inline for a while\n", avg); } }
+    if (avg < 10) {
+      if (++rt_thrash >= 3) { rt_state = 0; fprintf(stderr, "[gfx] render thread: avg %u calls/wait repeatedly, disabling render thread to avoid stalls\n", avg); }
+      else { rt_inline = 40000; fprintf(stderr, "[gfx] render thread: only %u calls per forced wait, running D3D inline for a while\n", avg); }
+    } else rt_thrash = 0;
+  }
 }
 /* Copy one deferrable call into the ring. Returns 0 when it cannot be (too large): the caller then drains and runs it directly. */
 static int rt_push(const PM *m, void *host, int slot, const uint64_t *iv, int ni, const float *fv, const uint8_t *ar, size_t ap) {
