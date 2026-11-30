@@ -49,6 +49,12 @@ static void px_cpu_place(void) {
      on cpu0-5 at 0.7-2.9 GHz once the game proper started), so every thread that presents gets the mask the first time it does. */
   if (pon && !placed) { placed = 1; long r = syscall(SYS_sched_setaffinity, 0, sizeof pmask, &pmask);
     dprintf(2, "[cpu] presenting thread tid %d %s prime cores mask=0x%llx (max %ld kHz)\n", (int)syscall(SYS_gettid), r == 0 ? "pinned to" : "could NOT be pinned to", (unsigned long long)pmask, pmx); }
+  if (pon) {
+    unsigned cpu_u = 0;
+    if (syscall(SYS_getcpu, &cpu_u, NULL, NULL) == 0 && cpu_u < 64 && !(pmask & (1ull << cpu_u))) {
+      syscall(SYS_sched_setaffinity, 0, sizeof pmask, &pmask);
+    }
+  }
   uint64_t now = px_now_ns();
   if (now >= next_rep && nrep < 40) { next_rep = now + 5000000000ull; nrep++; unsigned cpu_u = 0; int c = syscall(SYS_getcpu, &cpu_u, NULL, NULL) == 0 ? (int)cpu_u : -1; char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", c);
     long cur = c >= 0 ? px_rd_long(p) : -1; dprintf(2, "[cpu] game thread on cpu%d at %ld MHz\n", c, cur > 0 ? cur / 1000 : -1); }
