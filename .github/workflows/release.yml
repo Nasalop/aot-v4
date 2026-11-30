@@ -37,7 +37,7 @@ jobs:
         if: steps.gen.outputs.cache-hit != 'true'
         run: |
           pip install capstone pefile
-          AOT_BACKEND=a64 python src/transpiler/aot_transpiler.py game/game.exe gen | tee transpile.log
+          AOT_BACKEND=a64 AOT_ICOUNT=0 python src/transpiler/aot_transpiler.py game/game.exe gen | tee transpile.log
           tar -C gen -cf - . | zstd -T0 -3 -o gen.tar.zst
           ls -la gen.tar.zst; du -sh gen
       - uses: actions/upload-artifact@v4
