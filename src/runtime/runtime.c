@@ -535,16 +535,24 @@ uint64_t aot_tail(CPU *c, uint64_t pc) {
 
 /* ARM64 assembly backend: a dispatch miss on an import thunk address is served right here and execution continues at the import's return address, instead of
    leaving the translated code and re-entering through run() for every import call. Returns 0 when pc is not a servable import (caller then exits as before). */
+/* profile build (no pgo/heat.txt at transpile time): the translated code counts block executions; dump them as "hexaddr count" for pgo/heat.txt */
+extern uint64_t aot_bc[] __attribute__((weak)); extern const int aot_bc_n __attribute__((weak)); extern const uint32_t aot_bc_addr[] __attribute__((weak));
+void aot_heat_dump(void) {
+  if (!&aot_bc_n || aot_bc_n <= 0) return;
+  FILE *f = fopen("aot_heat.txt.tmp", "w"); if (!f) return; uint64_t tot = 0;
+  for (int i = 0; i < aot_bc_n; i++) if (aot_bc[i]) { fprintf(f, "%x %llu\n", aot_bc_addr[i], (unsigned long long)aot_bc[i]); tot += aot_bc[i]; }
+  fclose(f); rename("aot_heat.txt.tmp", "aot_heat.txt"); fprintf(stderr, "[pgo] block counts written to aot_heat.txt (%llu block executions)\n", (unsigned long long)tot);
+}
 /* counters kept by the ARM64 backend in this thread's CPU struct */
 void aot_cpu_counters(uint64_t o[3]) { if (cur_cpu) { o[0] = cur_cpu->pf_ic; o[1] = cur_cpu->pf_slow; o[2] = cur_cpu->pf_rmiss; } else o[0] = o[1] = o[2] = 0; }
-static uint32_t imp_cnt[4096]; static uint64_t imp_tk[4096];
+static uint32_t imp_cnt[4096];
 uint64_t aot_imp_total(void) { uint64_t t = 0; for (int i = 0; i < 4096; i++) t += imp_cnt[i]; return t; }
 /* the busiest imports since the last call (count, average cost): printed once a second next to the game-thread profile */
 void aot_imp_top_report(void) {
   for (int k = 0; k < 6; k++) { int bi = -1; for (int i = 0; i < 4096 && i < nthunks; i++) if (imp_cnt[i] && (bi < 0 || imp_cnt[i] > imp_cnt[bi])) bi = i;
     if (bi < 0 || imp_cnt[bi] < 1000) break;
-    fprintf(stderr, "[perf]   import %s: %u calls/s, %.0f ns each (includes the shim body)\n", thunks[bi].name, imp_cnt[bi], (double)imp_tk[bi] * 1e9 / (double)aot_perf_hz() / imp_cnt[bi]); imp_cnt[bi] = 0; imp_tk[bi] = 0; }
-  memset(imp_cnt, 0, sizeof imp_cnt); memset(imp_tk, 0, sizeof imp_tk);
+    fprintf(stderr, "[perf]   import %s: %u calls/s\n", thunks[bi].name, imp_cnt[bi]); imp_cnt[bi] = 0; }
+  memset(imp_cnt, 0, sizeof imp_cnt); 
 }
 uint64_t aot_a64_imp_c(CPU *c, uint64_t pc) {
   if (pc < THUNK_BASE || pc >= THUNK_BASE + (uint64_t)MAXTHUNK * THUNK_SZ) return 0;
@@ -553,13 +561,9 @@ uint64_t aot_a64_imp_c(CPU *c, uint64_t pc) {
   if (__builtin_expect(imp_trace < 0, 0)) imp_trace = getenv("AOT_TRACE_IMPORTS") != NULL;
   if (imp_trace) return 0;
   Thunk *t = &thunks[idx]; WdThread *w = wd_self(); w->imp[w->in++ % 12] = idx;
-  uint64_t t0 = aot_perf_ticks();
   uint64_t np = aot_x86_thunk(c, t->fn, t->pop, t->fp);
   imp_post(idx, t, c);
-  uint64_t t1 = aot_perf_ticks();
-  if (aot_guest_depth == 1) { aot_perf_guest += t1 - pf_mark_g; pf_mark_g = t1; }   /* time-sliced: this code never returns to run(), so book the guest time up to here now (shim time stays inside, as in the C backend) */
-  aot_perf_shim += t1 - t0; aot_perf_shim_n++;
-  if (idx < 4096) { imp_cnt[idx]++; imp_tk[idx] += t1 - t0; }
+  if (idx < 4096) imp_cnt[idx]++;   /* (no per-call clock reads any more: the old shim/guest time split was dominated by sleeping threads anyway) */
   return np;
 }
 
