@@ -180,13 +180,14 @@ void aot_input_view(uint32_t w, uint32_t h) {
   static int logged; view_w = w ? w : 1; view_h = h ? h : 1; view_known = (w && h) != 0;
   if (view_known && !logged++) fprintf(stderr, "[in] surface size %ux%u (touch coordinates are scaled into the client area)\n", w, h);
 }
-void aot_input_mouse(int kind, float x, float y) {   /* kind: 0 move, 1 left down, 2 left up, 3 right down, 4 right up */
-  if (kind < 0 || kind > 4) { fprintf(stderr, "[in] mouse: rejected event kind %d\n", kind); return; }
+void aot_input_mouse(int kind, float x, float y) {   /* kind: 0 move, 1 left down, 2 left up, 3 right down, 4 right up, 5 gesture start, 6 gesture end */
+  if (kind < 0 || kind > 6) { fprintf(stderr, "[in] mouse: rejected event kind %d\n", kind); return; }
   uint32_t cw, ch; aot_win_client_size(&cw, &ch);
   /* Without a reported surface size the incoming coordinates are already surface pixels; scaling them
      by client/1 put every tap thousands of pixels off-screen, so a press that should hit a button missed. */
   int px = view_known ? (int32_t)(x * (float)cw / (float)view_w) : (int32_t)x;
   int py = view_known ? (int32_t)(y * (float)ch / (float)view_h) : (int32_t)y;
+  if (kind == 5 || kind == 6) { mx_seen = 1; mx_last = px; my_last = py; return; }
   if (!mx_seen) { mx_seen = 1; mx_last = px; my_last = py; }
   if (mx_warp) { if (kind == 0) { mx += px - mx_last; my += py - my_last; } }   /* pointer lock: motion only, position anchored where the game put it */
   else { mx = px; my = py; }
