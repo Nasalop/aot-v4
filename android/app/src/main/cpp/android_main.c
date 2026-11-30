@@ -137,18 +137,30 @@ static int32_t on_input(struct android_app *app, AInputEvent *e) {
       aot_input_pad(&pad); return 1;
     }
     /* touch -> Win32 mouse: a finger is look travel only (no button), so swiping can never click. */
+    static int32_t look_pid = -1;
     int a = AMotionEvent_getAction(e), act = a & AMOTION_EVENT_ACTION_MASK, idx = (a & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
-    float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     if (g_app->window) aot_input_view((uint32_t)ANativeWindow_getWidth(g_app->window), (uint32_t)ANativeWindow_getHeight(g_app->window));
-    switch (act) {
-      /* A finger on the surface only moves the pointer: clicks come from the on-screen buttons (the Java
-         overlay in GameActivity.ControlsView) and from a physical gamepad, so dragging to look around can
-         never fire the weapon, open a door or pick a menu entry. */
-      case AMOTION_EVENT_ACTION_DOWN: aot_input_mouse(5, x, y); break;   /* gesture start, then travel = look */
-      case AMOTION_EVENT_ACTION_MOVE: case AMOTION_EVENT_ACTION_POINTER_DOWN: case AMOTION_EVENT_ACTION_POINTER_UP:
-        aot_input_mouse(0, x, y); break;
-      case AMOTION_EVENT_ACTION_UP: case AMOTION_EVENT_ACTION_CANCEL:
-        aot_input_mouse(6, x, y); break;   /* gesture end: no pending offset is left to snap the view */
+    if (act == AMOTION_EVENT_ACTION_DOWN) {
+      look_pid = AMotionEvent_getPointerId(e, 0);
+      aot_input_mouse(5, AMotionEvent_getX(e, 0), AMotionEvent_getY(e, 0));
+    } else if (act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_CANCEL) {
+      size_t n = AMotionEvent_getPointerCount(e), pi = 0;
+      for (size_t i = 0; i < n; i++) if (AMotionEvent_getPointerId(e, i) == look_pid) { pi = i; break; }
+      aot_input_mouse(6, AMotionEvent_getX(e, pi), AMotionEvent_getY(e, pi));
+      look_pid = -1;
+    } else if (act == AMOTION_EVENT_ACTION_POINTER_UP && AMotionEvent_getPointerId(e, idx) == look_pid) {
+      aot_input_mouse(6, AMotionEvent_getX(e, idx), AMotionEvent_getY(e, idx));
+      size_t n = AMotionEvent_getPointerCount(e);
+      if (n > 1) {
+        size_t ni = (idx == 0) ? 1 : 0;
+        look_pid = AMotionEvent_getPointerId(e, ni);
+        aot_input_mouse(5, AMotionEvent_getX(e, ni), AMotionEvent_getY(e, ni));
+      } else look_pid = -1;
+    } else if (act == AMOTION_EVENT_ACTION_MOVE) {
+      size_t n = AMotionEvent_getPointerCount(e);
+      for (size_t i = 0; i < n; i++) if (AMotionEvent_getPointerId(e, i) == look_pid) {
+        aot_input_mouse(0, AMotionEvent_getX(e, i), AMotionEvent_getY(e, i)); break;
+      }
     }
     return 1;
   }
