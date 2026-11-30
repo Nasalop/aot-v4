@@ -20,7 +20,7 @@ jobs:
             if [ "$(echo "$C" | grep -c .)" = 1 ]; then echo "using $C as game/game.exe"; cp "$C" game/game.exe; fi
           fi
           test -f game/game.exe || { echo "game/game.exe is missing" >&2; ls -la game; exit 1; }
-          echo "key=$(sha256sum game/game.exe src/transpiler/aot_transpiler.py src/transpiler/a64gen.py | sha256sum | cut -c1-16)" >> $GITHUB_OUTPUT
+          echo "key=$(sha256sum game/game.exe src/transpiler/aot_transpiler.py src/transpiler/a64gen.py $(ls pgo/heat.txt 2>/dev/null) | sha256sum | cut -c1-16)" >> $GITHUB_OUTPUT
       - uses: actions/cache@v4
         id: gen
         with:
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Object cache key (translated code + runtime headers + flags)
         id: k
-        run: echo "key=${{ needs.game-translate.outputs.key }}-$(cat src/runtime/*.h | sha256sum | cut -c1-12)-O2rel-v83" >> $GITHUB_OUTPUT
+        run: echo "key=${{ needs.game-translate.outputs.key }}-$(cat src/runtime/*.h | sha256sum | cut -c1-12)-O2rel-v84" >> $GITHUB_OUTPUT
       - uses: actions/cache@v4
         id: obj
         with:
