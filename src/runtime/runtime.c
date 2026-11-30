@@ -558,12 +558,17 @@ uint64_t aot_a64_imp_c(CPU *c, uint64_t pc) {
   if (pc < THUNK_BASE || pc >= THUNK_BASE + (uint64_t)MAXTHUNK * THUNK_SZ) return 0;
   int idx = (int)((pc - THUNK_BASE) / THUNK_SZ);
   if (!aot_is_pe32 || idx <= RET_IDX || idx >= nthunks || !thunks[idx].fn) return 0;
+  Thunk *t = &thunks[idx];
+#ifndef AOT_RELEASE
   if (__builtin_expect(imp_trace < 0, 0)) imp_trace = getenv("AOT_TRACE_IMPORTS") != NULL;
   if (imp_trace) return 0;
-  Thunk *t = &thunks[idx]; WdThread *w = wd_self(); w->imp[w->in++ % 12] = idx;
+  WdThread *w = wd_self(); w->imp[w->in++ % 12] = idx;
+#endif
   uint64_t np = aot_x86_thunk(c, t->fn, t->pop, t->fp);
   imp_post(idx, t, c);
-  if (idx < 4096) imp_cnt[idx]++;   /* (no per-call clock reads any more: the old shim/guest time split was dominated by sleeping threads anyway) */
+#ifndef AOT_RELEASE
+  if (idx < 4096) imp_cnt[idx]++;
+#endif
   return np;
 }
 
