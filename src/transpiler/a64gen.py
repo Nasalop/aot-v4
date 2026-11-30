@@ -134,10 +134,13 @@ class Blk:
             v = s.val(ops[0], 'w0')
             if v == W(4): s.e('mov w0, w23'); v = 'w0'   # push esp stores the value from BEFORE the decrement
             s.e('str %s, [x23, #-4]!' % v); return
-        if mn == 'pop' and n == 1 and ops[0].type == 1 and ops[0].size == 4:
-            r = s.reg(ops[0])
-            if r == 4: raise Fn()
-            s.e('ldr %s, [x23], #4' % W(r)); return
+        if mn == 'pop' and n == 1 and ops[0].size == 4:
+            if ops[0].type == 1:
+                r = s.reg(ops[0])
+                if r == 4: raise Fn()
+                s.e('ldr %s, [x23], #4' % W(r)); return
+            if ops[0].type == 3:
+                s.e('ldr w0, [x23], #4'); s.e('str w0, %s' % s.addr(ops[0])); return
         return s.ins2(i, nd, fuse)
 
     R8 = {X86_REG_AL: (0, 0), X86_REG_CL: (1, 0), X86_REG_DL: (2, 0), X86_REG_BL: (3, 0), X86_REG_AH: (0, 8), X86_REG_CH: (1, 8), X86_REG_DH: (2, 8), X86_REG_BH: (3, 8)}
@@ -278,6 +281,23 @@ class Blk:
             raise Fn()
         if mn == 'fnstcw' and n == 1 and ops[0].type == 3 and ops[0].size == 2: s.e('ldrh w0, [x27, #%d]' % s.FCW); s.e('strh w0, %s' % s.addr(ops[0], al=2)); return
         if mn == 'fldcw' and n == 1 and ops[0].type == 3 and ops[0].size == 2: s.e('ldrh w0, %s' % s.addr(ops[0], al=2)); s.e('strh w0, [x27, #%d]' % s.FCW); return
+        if mn in ('fist', 'fistp') and n == 1 and ops[0].type == 3 and ops[0].size in (2, 4):
+            o = ops[0]; a = s.fslot(0, 0); s.e('ldr d0, %s' % a)
+            l_nan = s.lab(); l_rz = s.lab(); l_rm = s.lab(); l_rp = s.lab(); l_ok = s.lab(); l_st = s.lab()
+            s.e('fcmp d0, d0', 'b.vs %s' % l_nan)
+            if o.size == 2:
+                s.e('mov w2, #0x40e0', 'lsl x2, x2, #48', 'fmov d1, x2', 'fcmp d0, d1', 'b.ge %s' % l_nan, 'fneg d1, d1', 'fcmp d0, d1', 'b.lt %s' % l_nan)
+            else:
+                s.e('mov w2, #0x41e0', 'lsl x2, x2, #48', 'fmov d1, x2', 'fcmp d0, d1', 'b.ge %s' % l_nan, 'fneg d1, d1', 'fcmp d0, d1', 'b.lt %s' % l_nan)
+            s.e('ldrh w1, [x27, #%d]' % s.FCW, 'ubfx w1, w1, #10, #2', 'cbnz w1, %s' % l_rz, 'fcvtns w0, d0', 'b %s' % l_st,
+                '%s:' % l_rz, 'cmp w1, #3', 'b.ne %s' % l_rm, 'fcvtzs w0, d0', 'b %s' % l_st,
+                '%s:' % l_rm, 'cmp w1, #1', 'b.ne %s' % l_rp, 'fcvtms w0, d0', 'b %s' % l_st,
+                '%s:' % l_rp, 'fcvtps w0, d0', 'b %s' % l_st,
+                '%s:' % l_nan, *mov32('w0', 0x8000 if o.size == 2 else 0x80000000),
+                '%s:' % l_st)
+            s.e('%s w0, %s' % ('strh' if o.size == 2 else 'str', s.addr(o, al=o.size)))
+            if mn == 'fistp': s.fpop()
+            return
         raise Fn()
     # ---------- SSE arithmetic / logic / conversion ----------
     def vsrc(s, op, reg, al):
@@ -286,7 +306,7 @@ class Blk:
         else: raise Fn()
     def sse(s, i, nd):
         mn = i.mnemonic; ops = i.operands; n = len(ops)
-        if n == 3 and mn == 'shufps': pass
+        if n == 3 and mn in ('shufps', 'pshufd'): pass
         elif n != 2: raise Fn()
         d, sr = ops[0], ops[1]
         if mn in ('movd',):
@@ -342,11 +362,23 @@ class Blk:
                     if op in ('min', 'max'): s.e('fcmp %s0, %s1' % (r, r), 'fcsel %s0, %s0, %s1, %s' % (r, r, r, 'mi' if op == 'min' else 'gt'))
                     else: s.e('%s %s0, %s0, %s1' % ({'add': 'fadd', 'sub': 'fsub', 'mul': 'fmul', 'div': 'fdiv'}[op], r, r, r))
                 s.e('str %s0, [x27, #%d]' % (r, od)); return
-            if op in ('min', 'max'): raise Fn()
             t = '4s' if ty == 'ps' else '2d'; s.vsrc(sr, 'q1', 16)
+            if op in ('min', 'max'):
+                s.e('ldr q0, [x27, #%d]' % od)
+                if op == 'min': s.e('fcmgt v2.%s, v1.%s, v0.%s' % (t, t, t))
+                else: s.e('fcmgt v2.%s, v0.%s, v1.%s' % (t, t, t))
+                s.e('bsl v2.16b, v0.16b, v1.16b', 'str q2, [x27, #%d]' % od); return
             if op == 'sqrt': s.e('fsqrt v0.%s, v1.%s' % (t, t))
             else: s.e('ldr q0, [x27, #%d]' % od, '%s v0.%s, v0.%s, v1.%s' % ({'add': 'fadd', 'sub': 'fsub', 'mul': 'fmul', 'div': 'fdiv'}[op], t, t, t))
             s.e('str q0, [x27, #%d]' % od); return
+        if mn in ('rcpss', 'rsqrtss'):
+            s.vsrc(sr, 's1', 4); s.e('fmov s2, #1.0')
+            if mn == 'rsqrtss': s.e('fsqrt s1, s1')
+            s.e('fdiv s0, s2, s1', 'str s0, [x27, #%d]' % od); return
+        if mn in ('rcpps', 'rsqrtps'):
+            s.vsrc(sr, 'q1', 16); s.e('fmov v2.4s, #1.0')
+            if mn == 'rsqrtps': s.e('fsqrt v1.4s, v1.4s')
+            s.e('fdiv v0.4s, v2.4s, v1.4s', 'str q0, [x27, #%d]' % od); return
         LG = {'xorps': 'eor', 'xorpd': 'eor', 'pxor': 'eor', 'andps': 'and', 'andpd': 'and', 'pand': 'and', 'orps': 'orr', 'orpd': 'orr', 'por': 'orr', 'andnps': 'andn', 'andnpd': 'andn', 'pandn': 'andn'}
         if mn in LG:
             if LG[mn] == 'eor' and sr.type == 1 and sr.reg == d.reg: s.e('stp xzr, xzr, [x27, #%d]' % od); return
@@ -364,11 +396,23 @@ class Blk:
         if mn == 'cvtps2pd': s.vsrc(sr, 'd1', 8); s.e('fcvtl v0.2d, v1.2s', 'str q0, [x27, #%d]' % od); return
         if mn == 'cvtpd2ps': s.vsrc(sr, 'q1', 16); s.e('fcvtn v0.2s, v1.2d', 'str q0, [x27, #%d]' % od); return
         if mn == 'cvtdq2ps': s.vsrc(sr, 'q1', 16); s.e('scvtf v0.4s, v1.4s', 'str q0, [x27, #%d]' % od); return
+        if mn == 'cvttps2dq': s.vsrc(sr, 'q1', 16); s.e('fcvtzs v0.4s, v1.4s', 'str q0, [x27, #%d]' % od); return
+        if mn in ('paddb', 'paddw', 'paddd', 'paddq', 'psubb', 'psubw', 'psubd', 'psubq', 'pcmpeqb', 'pcmpeqw', 'pcmpeqd', 'pcmpgtb', 'pcmpgtw', 'pcmpgtd', 'pmullw'):
+            ty = {'b': '16b', 'w': '8h', 'd': '4s', 'q': '2d'}[mn[-1]]
+            aop = 'add' if mn.startswith('padd') else 'sub' if mn.startswith('psub') else 'cmeq' if mn.startswith('pcmpeq') else 'cmgt' if mn.startswith('pcmpgt') else 'mul'
+            s.vsrc(sr, 'q1', 16); s.e('ldr q0, [x27, #%d]' % od, '%s v0.%s, v0.%s, v1.%s' % (aop, ty, ty, ty), 'str q0, [x27, #%d]' % od); return
+        if mn in ('punpcklbw', 'punpcklwd', 'punpckldq', 'punpcklqdq', 'punpckhbw', 'punpckhwd', 'punpckhdq', 'punpckhqdq'):
+            ty = {'bw': '16b', 'wd': '8h', 'dq': '4s', 'qdq': '2d'}[mn[7:]]
+            zop = 'zip1' if mn[6] == 'l' else 'zip2'
+            s.vsrc(sr, 'q1', 16); s.e('ldr q0, [x27, #%d]' % od, '%s v0.%s, v0.%s, v1.%s' % (zop, ty, ty, ty), 'str q0, [x27, #%d]' % od); return
         if mn in ('unpcklps', 'unpckhps'):
             s.vsrc(sr, 'q1', 16); s.e('ldr q0, [x27, #%d]' % od, '%s v0.4s, v0.4s, v1.4s' % ('zip1' if mn == 'unpcklps' else 'zip2'), 'str q0, [x27, #%d]' % od); return
         if mn == 'shufps' and n == 3 and ops[2].type == 2:
             im = ops[2].imm & 255; s.vsrc(sr, 'q1', 16); s.e('ldr q0, [x27, #%d]' % od)
             s.e('mov v2.s[0], v0.s[%d]' % (im & 3), 'mov v2.s[1], v0.s[%d]' % ((im >> 2) & 3), 'mov v2.s[2], v1.s[%d]' % ((im >> 4) & 3), 'mov v2.s[3], v1.s[%d]' % ((im >> 6) & 3), 'str q2, [x27, #%d]' % od); return
+        if mn == 'pshufd' and n == 3 and ops[2].type == 2:
+            im = ops[2].imm & 255; s.vsrc(sr, 'q1', 16)
+            s.e('mov v2.s[0], v1.s[%d]' % (im & 3), 'mov v2.s[1], v1.s[%d]' % ((im >> 2) & 3), 'mov v2.s[2], v1.s[%d]' % ((im >> 4) & 3), 'mov v2.s[3], v1.s[%d]' % ((im >> 6) & 3), 'str q2, [x27, #%d]' % od); return
         if mn in ('comiss', 'ucomiss', 'comisd', 'ucomisd'):
             r = 's' if mn.endswith('ss') else 'd'; s.vsrc(sr, r + '1', 4 if r == 's' else 8); s.e('ldr %s0, [x27, #%d]' % (r, od), 'fcmp %s0, %s1' % (r, r))
             need = nd & set(FB)
@@ -379,7 +423,7 @@ class Blk:
             if 'of' in need: s.e('bfi x28, xzr, #11, #1')
             return
         raise Fn()
-    SSE_SET = frozenset('addss subss mulss divss sqrtss minss maxss addsd subsd mulsd divsd sqrtsd minsd maxsd addps subps mulps divps sqrtps addpd subpd mulpd divpd sqrtpd xorps xorpd pxor andps andpd pand orps orpd por andnps andnpd pandn cvtss2sd cvtsd2ss cvtsi2sd cvtsi2ss cvtps2pd cvtpd2ps cvtdq2ps unpcklps unpckhps shufps comiss ucomiss comisd ucomisd movd movq movsd movlps movhps movlpd movhpd movhlps movlhps pslldq psrldq cmpeqps cmpltps cmpleps cmpneqps cmpnltps cmpnleps'.split())
+    SSE_SET = frozenset('addss subss mulss divss sqrtss minss maxss addsd subsd mulsd divsd sqrtsd minsd maxsd addps subps mulps divps sqrtps minps maxps addpd subpd mulpd divpd sqrtpd minpd maxpd rcpss rsqrtss rcpps rsqrtps pshufd cvttps2dq paddb paddw paddd paddq psubb psubw psubd psubq pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd pmullw punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq xorps xorpd pxor andps andpd pand orps orpd por andnps andnpd pandn cvtss2sd cvtsd2ss cvtsi2sd cvtsi2ss cvtps2pd cvtpd2ps cvtdq2ps unpcklps unpckhps shufps comiss ucomiss comisd ucomisd movd movq movsd movlps movhps movlpd movhpd movhlps movlhps pslldq psrldq cmpeqps cmpltps cmpleps cmpneqps cmpnltps cmpnleps'.split())
     # ---------- condition consumers (setcc / cmovcc) ----------
     def arm_cc(s, cc):
         """test the packed flags in x28 for x86 condition cc; returns the ARM condition that is true iff cc holds"""
@@ -416,35 +460,45 @@ class Blk:
             if mn == 'xchg' and m.type != 3: m, r = r, m
             if m.type != 3 or r.type != 1 or m.size != 4 or r.size != 4: raise Fn()
             rr = W(s.reg(r)); s.addr(m, lea=True)   # guest address -> w10
-            L = s.lab(); s.e('mov w2, %s' % rr)
+            s.e('mov w2, %s' % rr)
             if mn == 'xchg':
-                s.e('%s:' % L, 'ldaxr w0, [x10]', 'stlxr w4, w2, [x10]', 'cbnz w4, %s' % L, 'mov %s, w0' % rr); return
+                s.e('swpal w2, w0, [x10]', 'mov %s, w0' % rr); return
             if mn == 'xadd':
-                s.e('%s:' % L, 'ldaxr w0, [x10]', 'add w3, w0, w2', 'stlxr w4, w3, [x10]', 'cbnz w4, %s' % L)
+                s.e('ldaddal w2, w0, [x10]')
                 if need: s.e('adds w5, w0, w2'); s.setf(need, 'add', 'w5')
                 s.e('mov %s, w0' % rr); return
-            Ld = s.lab(); De = s.lab()   # cmpxchg: eax == [m] ? [m] = r : eax = [m]; flags of cmp eax,[m]
-            s.e('%s:' % L, 'ldaxr w0, [x10]', 'subs w5, w19, w0', 'b.ne %s' % Ld, 'stlxr w4, w2, [x10]', 'cbnz w4, %s' % L, 'b %s' % De, '%s:' % Ld, 'clrex', 'mov w19, w0', '%s:' % De)
-            if need: s.setf(need, 'sub', 'w5')
-            return
+            # cmpxchg: eax == [m] ? [m] = r : eax = [m]; flags of cmp eax,[m]
+            s.e('mov w0, w19', 'casal w0, w2, [x10]')
+            if need: s.e('subs w5, w19, w0'); s.setf(need, 'sub', 'w5')
+            s.e('mov w19, w0'); return
         if lock and mn in ('add', 'sub', 'and', 'or', 'xor', 'inc', 'dec') and ops and ops[0].type == 3 and ops[0].size == 4:
             if mn in ('inc', 'dec') and n == 1: s.e('mov w2, #1'); need = need - {'cf'}
             elif n == 2 and ops[1].type == 2: s.e(*mov32('w2', ops[1].imm & 0xffffffff))
             elif n == 2 and ops[1].type == 1 and ops[1].size == 4: s.e('mov w2, %s' % W(s.reg(ops[1])))
             else: raise Fn()
-            s.addr(ops[0], lea=True); L = s.lab()
-            op = {'add': 'add', 'inc': 'add', 'sub': 'sub', 'dec': 'sub', 'and': 'and', 'or': 'orr', 'xor': 'eor'}[mn]
-            s.e('%s:' % L, 'ldaxr w0, [x10]', '%s w3, w0, w2' % op, 'stlxr w4, w3, [x10]', 'cbnz w4, %s' % L)
-            if need:
-                if mn in ('add', 'inc'): s.e('adds w5, w0, w2'); s.setf(need, 'add', 'w5')
-                elif mn in ('sub', 'dec'): s.e('subs w5, w0, w2'); s.setf(need, 'sub', 'w5')
-                else: s.e('%s w5, w0, w2' % op, 'tst w5, w5'); s.setf(need, 'logic', 'w5')
+            s.addr(ops[0], lea=True)
+            dst = 'w0' if need else 'wzr'
+            if mn in ('add', 'inc'):
+                s.e('ldaddal w2, %s, [x10]' % dst)
+                if need: s.e('adds w5, w0, w2'); s.setf(need, 'add', 'w5')
+            elif mn in ('sub', 'dec'):
+                s.e('neg w3, w2', 'ldaddal w3, %s, [x10]' % dst)
+                if need: s.e('subs w5, w0, w2'); s.setf(need, 'sub', 'w5')
+            elif mn == 'and':
+                s.e('mvn w3, w2', 'ldclral w3, %s, [x10]' % dst)
+                if need: s.e('and w5, w0, w2', 'tst w5, w5'); s.setf(need, 'logic', 'w5')
+            elif mn == 'or':
+                s.e('ldsetal w2, %s, [x10]' % dst)
+                if need: s.e('orr w5, w0, w2', 'tst w5, w5'); s.setf(need, 'logic', 'w5')
+            else:
+                s.e('ldeoral w2, %s, [x10]' % dst)
+                if need: s.e('eor w5, w0, w2', 'tst w5, w5'); s.setf(need, 'logic', 'w5')
             return
         raise Fn()
     def ins2(s, i, nd, fuse=None):
         """sized moves, extensions, shifts, 8-bit compares and the rest of the common integer forms"""
         mn = i.mnemonic; ops = i.operands; n = len(ops); need = nd & set(FB)
-        if mn[0] == 'f' and mn not in ('fist', 'fistp') : return s.x87(i, nd)
+        if mn[0] == 'f': return s.x87(i, nd)
         if mn in s.SSE_SET: return s.sse(i, nd)
         if mn in ('movaps', 'movups', 'movdqa', 'movdqu', 'movapd', 'movupd', 'movss') and n == 2: return s.sse_move(i, ops)
         if mn == 'mov' and n == 2 and ops[0].size in (1, 2) and ops[0].size == ops[1].size:
@@ -548,6 +602,34 @@ class Blk:
             s.e('subs w0, wzr, %s' % r); s.setf(need, 'sub', 'w0'); s.e('mov %s, w0' % r); return
         if mn == 'leave' and n == 0: s.e('mov w23, w24', 'ldr w24, [x23]', 'add w23, w23, #4'); return
         if mn == 'cdq' and n == 0: s.e('asr w21, w19, #31'); return
+        if mn == 'cld' and n == 0: s.e('strb wzr, [x27, #765]'); return
+        if mn == 'std' and n == 0: s.e('mov w0, #1', 'strb w0, [x27, #765]'); return
+        if mn in ('rep movsb', 'rep movsw', 'rep movsd'):
+            sz = {'b': 1, 'w': 2, 'd': 4}[mn[-1]]; ldop = {1: 'ldrb', 2: 'ldrh', 4: 'ldr'}[sz]; stop = {1: 'strb', 2: 'strh', 4: 'str'}[sz]
+            lf = s.lab(); lb = s.lab(); ld = s.lab()
+            s.e('cbz w20, %s' % ld, 'ldrb w0, [x27, #765]', 'cbnz w0, %s' % lb,
+                '%s:' % lf, '%s w1, [x25], #%d' % (ldop, sz), '%s w1, [x26], #%d' % (stop, sz), 'subs w20, w20, #1', 'b.ne %s' % lf, 'b %s' % ld,
+                '%s:' % lb, '%s w1, [x25], #-%d' % (ldop, sz), '%s w1, [x26], #-%d' % (stop, sz), 'subs w20, w20, #1', 'b.ne %s' % lb,
+                '%s:' % ld, 'mov w25, w25', 'mov w26, w26'); return
+        if mn in ('rep stosb', 'rep stosw', 'rep stosd'):
+            sz = {'b': 1, 'w': 2, 'd': 4}[mn[-1]]; stop = {1: 'strb', 2: 'strh', 4: 'str'}[sz]
+            lf = s.lab(); lb = s.lab(); ld = s.lab()
+            s.e('cbz w20, %s' % ld, 'ldrb w0, [x27, #765]', 'cbnz w0, %s' % lb,
+                '%s:' % lf, '%s w19, [x26], #%d' % (stop, sz), 'subs w20, w20, #1', 'b.ne %s' % lf, 'b %s' % ld,
+                '%s:' % lb, '%s w19, [x26], #-%d' % (stop, sz), 'subs w20, w20, #1', 'b.ne %s' % lb,
+                '%s:' % ld, 'mov w26, w26'); return
+        if mn == 'cwde' and n == 0: s.e('sxth w19, w19'); return
+        if mn == 'cbw' and n == 0: s.e('sxtb w0, w19', 'bfi x19, x0, #0, #16'); return
+        if mn in ('rol', 'ror') and n == 2 and ops[0].type == 1 and ops[0].size == 4 and not need:
+            dr = W(s.reg(ops[0]))
+            if ops[1].type == 2:
+                c = ops[1].imm & 31
+                if c: s.e('ror %s, %s, #%d' % (dr, dr, c if mn == 'ror' else (32 - c)))
+                return
+            if ops[1].type == 1 and ops[1].reg == X86_REG_CL:
+                if mn == 'ror': s.e('ror %s, %s, w20' % (dr, dr))
+                else: s.e('neg w0, w20', 'ror %s, %s, w0' % (dr, dr))
+                return
         if mn in ('inc', 'dec') and n == 1 and ops[0].type == 3 and ops[0].size == 4:
             need = need & {'zf', 'sf', 'of', 'pf'}; a = s.addr(ops[0]); s.e('ldr w0, %s' % a)
             s.e('%s w3, w0, #1' % (('adds' if mn == 'inc' else 'subs') if need else ('add' if mn == 'inc' else 'sub')))
@@ -647,11 +729,18 @@ def logic_imm(v):
 
 # ======================= block terminators + program builder =======================
 def disp_site(o, sh, mulc, tag, call=None):
-    """Per-site dispatch of the guest pc in w9: first probe inline (its own indirect branch), collisions/misses go to the shared slow path.
+    """Per-site dispatch of the guest pc in w9 using a lock-free 2-entry inline cache in .bss (two atomic 64-bit {host_off32, guest_pc32} slots); misses populate it via aot_a64_slow_ic.
     call = None: plain jump.  call = [lines]: indirect call whose shadow-stack entry was already pushed (its host return address is .Lc_<tag>)."""
-    o.extend(mov32('w10', mulc) + ['mul w10, w9, w10', 'lsr w10, w10, #%d' % sh, 'adrp x11, aot_a64_tab', 'add x10, x11, x10, lsl #4', 'ldr w11, [x10]', 'cmp w11, w9', 'b.ne .Ls_%s' % tag, 'ldr x12, [x10, #8]'])
-    if call is None: o.extend(['br x12', '.Ls_%s:' % tag, 'b aot_a64_slow'])
-    else: o.extend(['blr x12', '.Lc_%s:' % tag] + call + ['.Ls_%s:' % tag, 'bl aot_a64_slowc', 'b .Lc_%s' % tag])   # call = the lines that continue at the return address
+    (void_sh, void_mulc) = (sh, mulc)
+    o.extend(['.pushsection .bss.aot_ic,"aw",@nobits', '.balign 16', '.Lic_%s: .skip 16' % tag, '.popsection',
+              'adrp x10, .Lic_%s' % tag, 'add x10, x10, #:lo12:.Lic_%s' % tag,
+              'ldr x11, [x10]', 'cmp w11, w9', 'b.eq .Lh_%s' % tag,
+              'ldr x11, [x10, #8]', 'cmp w11, w9', 'b.ne .Ls_%s' % tag,
+              '.Lh_%s:' % tag, 'adrp x12, aot_a64_tab', 'add x12, x12, x11, asr #32'])
+    if call is None:
+        o.extend(['br x12', '.Ls_%s:' % tag, 'mov x14, x10', 'b aot_a64_slow_ic'])
+    else:
+        o.extend(['blr x12', '.Lc_%s:' % tag] + call + ['.Ls_%s:' % tag, 'mov x14, x10', 'bl aot_a64_slowc_ic', 'b .Lc_%s' % tag])
 
 def push_shadow(o, nx, tag):
     """guest call: push the return address on the guest stack and a (guest ret, host ret) pair on the shadow ring (x29, 8KB, 16-byte entries, wraps by clearing bit 13)"""
@@ -888,7 +977,7 @@ class Prog:
         if lm == 'ret' and not last.operands:
             o.append('ldr w9, [x23], #4'); pop_shadow(o, 'r%x' % last.address); return o
         if lm == 'ret' and op0 is not None and op0.type == 2:
-            o.extend(['ldr w9, [x23]'] + (['add w23, w23, #%d' % (4 + op0.imm)] if 4 + op0.imm < 4096 else mov32('w0', 4 + op0.imm) + ['add w23, w23, w0'])); disp_site(o, s.sh, s.mulc, 'r%x' % last.address); return o
+            o.extend(['ldr w9, [x23]'] + (['add w23, w23, #%d' % (4 + op0.imm)] if 4 + op0.imm < 4096 else mov32('w0', 4 + op0.imm) + ['add w23, w23, w0'])); pop_shadow(o, 'r%x' % last.address); return o
         s.fb_ctl(o, last, nd); return o
     def cond_from_flags(s, o, cc, lbl):
         """branch to lbl when x86 condition cc holds, reading the packed flags in x28"""
@@ -935,10 +1024,12 @@ def core_asm(prog, nregions):
          '.globl aot_a64_fl_load', '.hidden aot_a64_fl_load', 'aot_a64_fl_load:',
          'ldrb w28, [x27, #%d]' % OFF, 'ldrb w0, [x27, #%d]' % (OFF + 1), 'ldrb w1, [x27, #%d]' % (OFF + 2), 'ldrb w2, [x27, #%d]' % (OFF + 3), 'ldrb w3, [x27, #%d]' % (OFF + 4),
          'bfi w28, w0, #6, #1', 'bfi w28, w1, #7, #1', 'bfi w28, w2, #11, #1', 'bfi w28, w3, #2, #1', 'ret',
-         '.globl aot_a64_slow', '.hidden aot_a64_slow', 'aot_a64_slow:'] + (['ldr x10, [x27, #856]', 'add x10, x10, #1', 'str x10, [x27, #856]'] if ICOUNT else [])
+         '.globl aot_a64_slow', '.hidden aot_a64_slow', 'aot_a64_slow:', 'mov x14, #0',
+         '.globl aot_a64_slow_ic', '.hidden aot_a64_slow_ic', 'aot_a64_slow_ic:'] + (['ldr x10, [x27, #856]', 'add x10, x10, #1', 'str x10, [x27, #856]'] if ICOUNT else []) + [
+         'and w10, w9, #0xfff00000', 'movz w11, #0x6ff0, lsl #16', 'cmp w10, w11', 'b.eq .Lsl_miss']
     o += mov32('w10', prog.mulc) + ['mul w10, w9, w10', 'lsr w10, w10, #%d' % sh, 'adrp x13, aot_a64_tab',
          '.Lsl_loop:', 'add x11, x13, x10, lsl #4', 'ldr w12, [x11]', 'cbz w12, .Lsl_miss', 'cmp w12, w9', 'b.eq .Lsl_hit', 'add w10, w10, #1', 'and w10, w10, #%d' % mask, 'b .Lsl_loop',
-         '.Lsl_hit:', 'ldr x12, [x11, #8]', 'br x12',
+         '.Lsl_hit:', 'ldr x12, [x11, #8]', 'cbz x14, .Lsl_go', 'ldr x15, [x14]', 'str x15, [x14, #8]', 'sub x10, x12, x13', 'lsl x10, x10, #32', 'uxtw x11, w9', 'orr x10, x10, x11', 'str x10, [x14]', '.Lsl_go:', 'br x12',
          '.Lsl_miss:', 'str x9, [sp, #-16]!', 'stp x19, x20, [x27]', 'stp x21, x22, [x27, #16]', 'stp x23, x24, [x27, #32]', 'stp x25, x26, [x27, #48]',
          'bl aot_a64_xst', 'mov x0, x27', 'mov w1, w9', 'bl aot_a64_imp_c', 'bl aot_a64_xld',
          'ldr w19, [x27]', 'ldr w20, [x27, #8]', 'ldr w21, [x27, #16]', 'ldr w22, [x27, #24]', 'ldr w23, [x27, #32]', 'ldr w24, [x27, #40]', 'ldr w25, [x27, #48]', 'ldr w26, [x27, #56]',
@@ -947,7 +1038,8 @@ def core_asm(prog, nregions):
          'b aot_a64_retpop',
          '.globl aot_a64_retpop', '.hidden aot_a64_retpop', 'aot_a64_retpop:', 'sub x10, x29, #16', 'bfi x29, x10, #0, #13', 'ldp x0, x1, [x29]', 'cmp w0, w9', 'b.ne aot_a64_retmiss', 'ret x1',
          # indirect call that missed the inline probe: x30 (after the bl at the call site) becomes the host return address of the shadow entry just pushed
-         '.globl aot_a64_slowc', '.hidden aot_a64_slowc', 'aot_a64_slowc:', 'sub x11, x29, #8', 'mov x10, x29', 'bfi x10, x11, #0, #13', 'str x30, [x10]', 'b aot_a64_slow',
+         '.globl aot_a64_slowc', '.hidden aot_a64_slowc', 'aot_a64_slowc:', 'mov x14, #0',
+         '.globl aot_a64_slowc_ic', '.hidden aot_a64_slowc_ic', 'aot_a64_slowc_ic:', 'sub x11, x29, #8', 'mov x10, x29', 'bfi x10, x11, #0, #13', 'str x30, [x10]', 'b aot_a64_slow_ic',
          # ret whose shadow entry did not match (non-local return, longjmp, stale entries): look a few entries down, never past the ring base; else plain dispatch
          '.globl aot_a64_retmiss', '.hidden aot_a64_retmiss', 'aot_a64_retmiss:'] + (['ldr x10, [x27, #864]', 'add x10, x10, #1', 'str x10, [x27, #864]'] if ICOUNT else []) + ['tst x29, #0x1fff', 'b.ne .Lrm_go', 'add x29, x29, #16', 'b aot_a64_slow',
          '.Lrm_go:', 'mov x12, x29', 'mov w10, #32',
