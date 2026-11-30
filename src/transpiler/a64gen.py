@@ -334,6 +334,16 @@ class Blk:
             if d.type == 3 and sr.type == 1 and mn in ('movq', 'movsd', 'movlps', 'movlpd', 'movhps', 'movhpd'):
                 o = s.xmm(sr) + (8 if mn in ('movhps', 'movhpd') else 0); s.e('ldr d0, [x27, #%d]' % o); s.e('str d0, %s' % s.addr(d, al=8)); return
             raise Fn()
+        if mn in ('cvttss2si', 'cvttsd2si') and n == 2 and ops[0].type == 1 and ops[0].size == 4:
+            dr = W(s.reg(ops[0])); is_d = mn.endswith('sd2si'); r = 'd' if is_d else 's'
+            s.vsrc(sr, r + '1', 8 if is_d else 4)
+            l_nan = s.lab(); l_ok = s.lab()
+            s.e('fcmp %s1, %s1' % (r, r), 'b.vs %s' % l_nan)
+            if is_d:
+                s.e('mov w2, #0x41e0', 'lsl x2, x2, #48', 'fmov d2, x2', 'fcmp d1, d2', 'b.ge %s' % l_nan, 'fneg d2, d2', 'fcmp d1, d2', 'b.lt %s' % l_nan)
+            else:
+                s.e('movz w2, #0x4f00, lsl #16', 'fmov s2, w2', 'fcmp s1, s2', 'b.ge %s' % l_nan, 'fneg s2, s2', 'fcmp s1, s2', 'b.lt %s' % l_nan)
+            s.e('fcvtzs %s, %s1' % (dr, r), 'b %s' % l_ok, '%s:' % l_nan, 'movz %s, #0x8000, lsl #16' % dr, '%s:' % l_ok); return
         if d.type != 1 or not (X86_REG_XMM0 <= d.reg <= X86_REG_XMM7): raise Fn()
         od = s.xmm(d)
         import re as _re
@@ -423,7 +433,7 @@ class Blk:
             if 'of' in need: s.e('bfi x28, xzr, #11, #1')
             return
         raise Fn()
-    SSE_SET = frozenset('addss subss mulss divss sqrtss minss maxss addsd subsd mulsd divsd sqrtsd minsd maxsd addps subps mulps divps sqrtps minps maxps addpd subpd mulpd divpd sqrtpd minpd maxpd rcpss rsqrtss rcpps rsqrtps pshufd cvttps2dq paddb paddw paddd paddq psubb psubw psubd psubq pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd pmullw punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq xorps xorpd pxor andps andpd pand orps orpd por andnps andnpd pandn cvtss2sd cvtsd2ss cvtsi2sd cvtsi2ss cvtps2pd cvtpd2ps cvtdq2ps unpcklps unpckhps shufps comiss ucomiss comisd ucomisd movd movq movsd movlps movhps movlpd movhpd movhlps movlhps pslldq psrldq cmpeqps cmpltps cmpleps cmpneqps cmpnltps cmpnleps'.split())
+    SSE_SET = frozenset('addss subss mulss divss sqrtss minss maxss addsd subsd mulsd divsd sqrtsd minsd maxsd addps subps mulps divps sqrtps minps maxps addpd subpd mulpd divpd sqrtpd minpd maxpd rcpss rsqrtss rcpps rsqrtps pshufd cvttps2dq paddb paddw paddd paddq psubb psubw psubd psubq pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd pmullw punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq xorps xorpd pxor andps andpd pand orps orpd por andnps andnpd pandn cvtss2sd cvtsd2ss cvtsi2sd cvtsi2ss cvttss2si cvttsd2si cvtps2pd cvtpd2ps cvtdq2ps unpcklps unpckhps shufps comiss ucomiss comisd ucomisd movd movq movsd movlps movhps movlpd movhpd movhlps movlhps pslldq psrldq cmpeqps cmpltps cmpleps cmpneqps cmpnltps cmpnleps'.split())
     # ---------- condition consumers (setcc / cmovcc) ----------
     def arm_cc(s, cc):
         """test the packed flags in x28 for x86 condition cc; returns the ARM condition that is true iff cc holds"""
@@ -635,6 +645,33 @@ class Blk:
             s.e('%s w3, w0, #1' % (('adds' if mn == 'inc' else 'subs') if need else ('add' if mn == 'inc' else 'sub')))
             if need: s.setf(need, 'add' if mn == 'inc' else 'sub', 'w3')
             s.e('str w3, %s' % a); return
+        if mn in ('mul', 'imul') and n == 1 and ops[0].size == 4 and not (need & {'zf', 'sf', 'pf'}):
+            v = s.val(ops[0], 'w2')
+            if mn == 'mul':
+                s.e('umull x0, w19, %s' % v, 'mov w19, w0', 'lsr x21, x0, #32')
+                if need & {'cf', 'of'}:
+                    s.e('cmp x21, #0', 'cset w1, ne')
+                    if 'cf' in need: s.e('bfi x28, x1, #0, #1')
+                    if 'of' in need: s.e('bfi x28, x1, #11, #1')
+            else:
+                s.e('smull x0, w19, %s' % v, 'mov w19, w0', 'lsr x21, x0, #32')
+                if need & {'cf', 'of'}:
+                    s.e('cmp x0, w0, sxtw', 'cset w1, ne')
+                    if 'cf' in need: s.e('bfi x28, x1, #0, #1')
+                    if 'of' in need: s.e('bfi x28, x1, #11, #1')
+            return
+        if mn == 'bt' and n == 2 and ops[0].type == 1 and ops[0].size == 4 and ops[1].type == 2 and not (need - {'cf'}):
+            if 'cf' in need: s.e('ubfx w1, %s, #%d, #1' % (W(s.reg(ops[0])), ops[1].imm & 31), 'bfi x28, x1, #0, #1')
+            return
+        if mn in ('bsf', 'bsr') and n == 2 and ops[0].type == 1 and ops[0].size == 4 and ops[1].size == 4 and not (need - {'zf'}):
+            dr = W(s.reg(ops[0])); sv = s.val(ops[1], 'w2'); l_z = s.lab()
+            s.e('cbz %s, %s' % (sv, l_z))
+            if mn == 'bsf': s.e('rbit w0, %s' % sv, 'clz %s, w0' % dr)
+            else: s.e('clz w0, %s' % sv, 'eor %s, w0, #31' % dr)
+            if 'zf' in need:
+                l_d = s.lab(); s.e('bfi x28, xzr, #6, #1', 'b %s' % l_d, '%s:' % l_z, 'mov w1, #1', 'bfi x28, x1, #6, #1', '%s:' % l_d)
+            else: s.e('%s:' % l_z)
+            return
         if mn == 'imul' and not need and n in (2, 3) and ops[0].type == 1 and ops[0].size == 4:
             dr = s.reg(ops[0])
             if n == 2: a = W(dr); b = s.ldv(ops[1], 'w2')
