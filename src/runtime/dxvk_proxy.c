@@ -173,6 +173,9 @@ uint64_t aot_perf_ns(int k) {
   return (uint64_t)((double)t * 1e9 / (double)hz);
 }
 static uint64_t px_call(CPU *c, const PI *pi, int slot) {   /* timed wrapper around every guest->D3D call */
+#ifdef AOT_RELEASE
+  return px_call_inner(c, pi, slot);
+#else
   uint64_t t0 = aot_perf_ticks();
   uint64_t r = px_call_inner(c, pi, slot);
   uint64_t dt = aot_perf_ticks() - t0;
@@ -180,11 +183,13 @@ static uint64_t px_call(CPU *c, const PI *pi, int slot) {   /* timed wrapper aro
   int ti = (int)(pi - PIS); if (ti >= 0 && ti < 64) { pf_if_ticks[ti] += dt; pf_if_calls[ti]++; }
   if ((pf_calls & 255) == 0) pf_report();   /* the clock read inside costs about as much as a proxy call */
   return r;
+#endif
 }
 #define E_NOTIMPL_ 0x80004001u
 #define E_NOINTF_ 0x80004002u
 #define MAGIC 0x50583130u
-typedef struct { void *g, *h; size_t sz; uint32_t sub, type; void *spare; size_t spcap, gcap; int sv; } Shadow;   /* sv: the shadow still mirrors the host for its subresource */   /* spare: a retained low-memory block reused by the next Map (no allocator round trip per Map/Unmap) */
+static uint32_t g_sv_gen = 1;
+typedef struct { void *g, *h; size_t sz, cached_sz; uint32_t sub, type, cached_sub; void *spare; size_t spcap, gcap; uint32_t sv_gen; } Shadow;   /* sv_gen == g_sv_gen: the shadow still mirrors the host for its subresource */   /* spare: a retained low-memory block reused by the next Map (no allocator round trip per Map/Unmap) */
 /* The guest-visible object is only {vtable, magic, id}; everything the host side relies on (host pointer, interface, map shadows) lives in host memory,
    so guest code that scribbles on a COM object (intrusive refcounts at +4/+8, ...) cannot corrupt it. */
 typedef struct { void **vt; uint32_t magic, id; } GO;
@@ -407,15 +412,15 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
   /* Anything other than Map/Unmap may make the host contents of this resource differ from the shadow
      (copies into it, UpdateSubresource, GPU use), so the shadow stops being a usable mirror. */
   if (!(m->name[0] == 'M' && !strcmp(m->name, "Map")) && !(m->name[0] == 'U' && !strcmp(m->name, "Unmap")))
-    for (int i = 0; i < 4; i++) o->sh[i].sv = 0;
+    for (int i = 0; i < 4; i++) o->sh[i].sv_gen = 0;
   if ((m->name[0] == 'U' && !strcmp(m->name, "UpdateSubresource")) || (m->name[0] == 'C' && !strncmp(m->name, "Copy", 4)) || (m->name[0] == 'R' && !strcmp(m->name, "ResolveSubresource")))
-    for (uint32_t pi_ = 0; pi_ < npx; pi_++) for (int k_ = 0; k_ < 4; k_++) pxs[pi_]->sh[k_].sv = 0;   /* these write into OTHER resources behind their shadows' backs */
+    g_sv_gen++;   /* O(1) invalidation for all shadows across other resources */
 #define ALLOC(sz) ({ size_t _s = ((sz) + 15) & ~15u; if (ap + _s > sizeof ar) { fprintf(stderr, "[dxvk] %s::%s: argument too large for marshalling arena\n", pi->name, m->name); return E_NOTIMPL_; } void *_p = ar + ap; ap += _s; memset(_p, 0, _s); _p; })
   if (m->name[0] == 'U' && !strcmp(m->name, "Unmap")) {   /* flush a low-memory shadow back into the host mapping */
     uint32_t sub = m->n ? A(1) : 0;
     for (int i = 0; i < 4; i++) if (o->sh[i].g && o->sh[i].sub == sub) { Shadow *s = &o->sh[i];
       if (s->type != 1) { memcpy(s->h, s->g, s->sz); m_down += s->sz; }   /* READ maps wrote nothing back */
-      if (!s->spare && s->gcap <= (256u << 10)) { s->spare = s->g; s->spcap = s->gcap; } else { aot_gfree(s->g); s->sv = 0; } s->g = NULL; m_n++; m_report(); break; }
+      if (!s->spare && s->gcap <= (256u << 10)) { s->spare = s->g; s->spcap = s->gcap; } else { aot_gfree(s->g); s->sv_gen = 0; } s->g = NULL; m_n++; m_report(); break; }
   }
   if (m->name[0] == 'C' && !strcmp(m->name, "CreateBuffer") && A(1) && LD(uint32_t, A(1)) == 0) {
     /* The game asks for a zero-size buffer (a shader without constant buffers); native D3D10 drivers tolerated this, DXVK rejects it. Give it the smallest valid buffer instead of a NULL the game does not check. */
@@ -500,16 +505,21 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
     case 'w': { uint8_t *g = (uint8_t *)(uintptr_t)q->g; conv_wstr(g, h, 32); memcpy(g + 64, h + 128, 16); memcpy(g + 80, h + 144, 8); ST(uint32_t, g + 88, LD(uint64_t, h + 152)); break; }
     case 'M': case 'T': case 'U': {
       if ((int32_t)hr < 0) break;
-      void *hp = *(void **)h; size_t sz = 0; uint8_t d[160]; memset(d, 0, sizeof d);
-      static int16_t gd_of[64]; static uint8_t gd_known[64];   /* GetDesc slot: was a string scan per Map */
-      int ti_ = (int)(pi - PIS); if (ti_ >= 0 && ti_ < 64 && !gd_known[ti_]) { gd_of[ti_] = (int16_t)slot_by_name(pi, "GetDesc"); gd_known[ti_] = 1; }
-      int gd = (ti_ >= 0 && ti_ < 64) ? gd_of[ti_] : slot_by_name(pi, "GetDesc");
-      uint64_t gi[2] = { (uint64_t)(uintptr_t)o->host, (uint64_t)(uintptr_t)d }; float z[4] = { 0 };
-      if (gd >= 0) hcall(o->host, gd, gi, 2, z);
-      if (q->kind == 'M') sz = LD(uint32_t, d);
-      else { uint32_t w = LD(uint32_t, d), ht = LD(uint32_t, d + 4), dp = q->kind == 'U' ? LD(uint32_t, d + 8) : 1, ml = LD(uint32_t, d + (q->kind == 'U' ? 12 : 8)), fmt = LD(uint32_t, d + 16), mip = ml ? q->sub % ml : 0; (void)w;
-        ht = ht >> mip; if (!ht) ht = 1; if ((fmt >= 70 && fmt <= 84) || (fmt >= 94 && fmt <= 99)) ht = (ht + 3) / 4; dp = dp >> mip; if (!dp) dp = 1;
-        uint32_t pitch = LD(uint32_t, h + 8); sz = (size_t)pitch * ht; if (q->kind == 'U') sz = (size_t)LD(uint32_t, h + 12) * dp; }
+      void *hp = *(void **)h; size_t sz = 0;
+      if (o->sh[0].cached_sz && o->sh[0].cached_sub == q->sub) sz = o->sh[0].cached_sz;
+      else {
+        uint8_t d[160]; memset(d, 0, sizeof d);
+        static int16_t gd_of[64]; static uint8_t gd_known[64];   /* GetDesc slot: was a string scan per Map */
+        int ti_ = (int)(pi - PIS); if (ti_ >= 0 && ti_ < 64 && !gd_known[ti_]) { gd_of[ti_] = (int16_t)slot_by_name(pi, "GetDesc"); gd_known[ti_] = 1; }
+        int gd = (ti_ >= 0 && ti_ < 64) ? gd_of[ti_] : slot_by_name(pi, "GetDesc");
+        uint64_t gi[2] = { (uint64_t)(uintptr_t)o->host, (uint64_t)(uintptr_t)d }; float z[4] = { 0 };
+        if (gd >= 0) hcall(o->host, gd, gi, 2, z);
+        if (q->kind == 'M') sz = LD(uint32_t, d);
+        else { uint32_t w = LD(uint32_t, d), ht = LD(uint32_t, d + 4), dp = q->kind == 'U' ? LD(uint32_t, d + 8) : 1, ml = LD(uint32_t, d + (q->kind == 'U' ? 12 : 8)), fmt = LD(uint32_t, d + 16), mip = ml ? q->sub % ml : 0; (void)w;
+          ht = ht >> mip; if (!ht) ht = 1; if ((fmt >= 70 && fmt <= 84) || (fmt >= 94 && fmt <= 99)) ht = (ht + 3) / 4; dp = dp >> mip; if (!dp) dp = 1;
+          uint32_t pitch = LD(uint32_t, h + 8); sz = (size_t)pitch * ht; if (q->kind == 'U') sz = (size_t)LD(uint32_t, h + 12) * dp; }
+        if (sz) { o->sh[0].cached_sz = sz; o->sh[0].cached_sub = q->sub; }
+      }
       if (!hp || !sz) { fprintf(stderr, "[dxvk] %s::Map: cannot size the mapped region (sz=%zu)\n", pi->name, sz); break; }
       int si = -1; for (int i = 0; i < 4; i++) if (!o->sh[i].g) { si = i; break; }
       if (si < 0) { fprintf(stderr, "[dxvk] too many concurrent maps on one resource\n"); break; }
@@ -521,10 +531,10 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
                           unless something else touched the resource in between (sv);
            READ/WRITE/READ_WRITE - the app may read, so the current contents must be there. */
       if (q->type == 4) { }
-      else if (q->type == 5 && reused && sp_->sv && sp_->sub == q->sub) { }   /* only a retained block still holds the host contents; a fresh one is garbage */
+      else if (q->type == 5 && reused && sp_->sv_gen == g_sv_gen && sp_->sub == q->sub) { }   /* only a retained block still holds the host contents; a fresh one is garbage */
       else { memcpy(g, hp, sz); m_up += sz; }
       if (!m_logged) { m_logged = 1; fprintf(stderr, "[dxvk] Map: DISCARD maps are not zero-filled; NO_OVERWRITE maps skip the up-copy while the shadow is current\n"); }
-      sp_->g = g; sp_->h = hp; sp_->sz = sz; sp_->sub = q->sub; sp_->type = q->type; sp_->gcap = gcap; sp_->sv = 1;
+      sp_->g = g; sp_->h = hp; sp_->sz = sz; sp_->sub = q->sub; sp_->type = q->type; sp_->gcap = gcap; sp_->sv_gen = g_sv_gen;
       uint32_t *gs = (uint32_t *)(uintptr_t)q->g; if (q->kind == 'M') gs[0] = (uint32_t)(uintptr_t)g; else { gs[0] = (uint32_t)(uintptr_t)g; gs[1] = LD(uint32_t, h + 8); if (q->kind == 'U') gs[2] = LD(uint32_t, h + 12); }
       break; }
     }
