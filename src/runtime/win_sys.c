@@ -86,6 +86,35 @@ static uint64_t wait_handle_at(uint64_t arr, uint32_t i) {
 }
 static uint64_t wait_multi(CPU *c, uint32_t n, uint64_t arr, int all, uint32_t ms) {
   if (!n || n > 64) { aot_last_error = 87; return WAIT_FAILED; }
+  int all_kobj = 1;
+  for (uint32_t i = 0; i < n; i++) if (!h_get(wait_handle_at(arr, i))) { all_kobj = 0; break; }
+  if (all_kobj) {
+    uint32_t tid = cur_tid(); struct timespec dl; if (ms != INFINITE_MS) mono_deadline(&dl, ms);
+    if (ms) aot_wd_wait(wait_handle_at(arr, 0), ms, 1);
+    pthread_mutex_lock(&G);
+    for (;;) {
+      uint32_t got[64]; uint32_t k = 0;
+      for (uint32_t i = 0; i < n; i++) {
+        Obj *o = h_get(wait_handle_at(arr, i));
+        if (!o) { pthread_mutex_unlock(&G); if (ms) aot_wd_wait(0, 0, 0); return WAIT_FAILED; }
+        if (try_take(o, tid)) { got[k++] = i; if (!all) { pthread_mutex_unlock(&G); if (ms) aot_wd_wait(0, 0, 0); return WAIT_OBJECT_0 + i; } }
+        else if (all) { for (uint32_t j = 0; j < k; j++) { Obj *go = h_get(wait_handle_at(arr, got[j])); if (go) give_back(go); } k = 0xffffffff; break; }
+      }
+      if (all && k == n) { pthread_mutex_unlock(&G); if (ms) aot_wd_wait(0, 0, 0); return WAIT_OBJECT_0; }
+      if (!ms) { pthread_mutex_unlock(&G); return WAIT_TIMEOUT; }
+      int e = ms == INFINITE_MS ? pthread_cond_wait(&C, &G) : pthread_cond_timedwait(&C, &G, &dl);
+      if (e == ETIMEDOUT) {
+        k = 0;
+        for (uint32_t i = 0; i < n; i++) {
+          Obj *o = h_get(wait_handle_at(arr, i));
+          if (o && try_take(o, tid)) { got[k++] = i; if (!all) { pthread_mutex_unlock(&G); aot_wd_wait(0, 0, 0); return WAIT_OBJECT_0 + i; } }
+          else if (all) { for (uint32_t j = 0; j < k; j++) { Obj *go = h_get(wait_handle_at(arr, got[j])); if (go) give_back(go); } k = 0xffffffff; break; }
+        }
+        pthread_mutex_unlock(&G); aot_wd_wait(0, 0, 0);
+        return (all && k == n) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+      }
+    }
+  }
   struct timespec t0, t; clock_gettime(CLOCK_MONOTONIC, &t0);
   for (;;) {
     uint32_t got[64]; uint32_t k = 0;
