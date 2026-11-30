@@ -28,11 +28,12 @@ void aot_exit(int code) { fflush(stdout); dprintf(2, "\n[aot] program exited wit
 typedef void *(*hint_mgr_fn)(void); typedef void *(*hint_new_fn)(void *, const int32_t *, size_t, int64_t); typedef int (*hint_rep_fn)(void *, int64_t);
 static void *g_hint; static hint_rep_fn g_hint_rep; static uint64_t g_hint_last;
 static void hint_start(void) {
+  static int once; if (__atomic_exchange_n(&once, 1, __ATOMIC_SEQ_CST)) return;
   hint_mgr_fn gm = (hint_mgr_fn)dlsym(RTLD_DEFAULT, "APerformanceHint_getManager"); hint_new_fn cs = (hint_new_fn)dlsym(RTLD_DEFAULT, "APerformanceHint_createSession");
   g_hint_rep = (hint_rep_fn)dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
   if (!gm || !cs || !g_hint_rep) { LOG("performance hint API not available"); return; }
   void *mgr = gm(); if (!mgr) return; int32_t tid = (int32_t)syscall(SYS_gettid);
-  g_hint = cs(mgr, &tid, 1, 16666666); LOG("performance hint session %s", g_hint ? "created" : "refused");
+  g_hint = cs(mgr, &tid, 1, 16666666); LOG("performance hint session %s for tid %d", g_hint ? "created" : "refused", tid);
 }
 #include "aot_settings.h"   /* EDIT-menu settings: fps cap (below) and the upscaler (applied to the client size) */
 void aot_present_tick(void) {   /* once per presented frame, from the game thread */
@@ -48,11 +49,12 @@ void aot_present_tick(void) {   /* once per presented frame, from the game threa
     next_ns += step;
     clock_gettime(CLOCK_MONOTONIC, &t); now = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
   }
+  { static __thread int hint_bound; if (!hint_bound) { hint_bound = 1; hint_start(); } }
   if (!g_hint) return;
   if (g_hint_last) g_hint_rep(g_hint, (int64_t)(now - g_hint_last)); g_hint_last = now;
 }
 static void *game_thread(void *arg) {
-  (void)arg; hint_start();
+  (void)arg;
   static int started; if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST)) return NULL;   /* activity re-creation must not start a second game (it would fail to map the image again) */
   const char *ext = g_app->activity->externalDataPath; char dir[512], exe[600], lg[600];
   snprintf(dir, sizeof dir, "%s/game", ext); mkdir(ext, 0777); mkdir(dir, 0777);
