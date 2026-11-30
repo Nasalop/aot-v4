@@ -1395,7 +1395,7 @@ def emit_a64(rec, g, regions, owner, live_out, outdir, regions_per_file):
     tab = ['#include "aot_runtime.h"']
     tab += ['uint64_t region_%d(CPU*,uint64_t);' % k for k in range(len(regions))]
     tab.append('const int aot_is_pe32=1;'); tab.append('const int aot_backend_a64=1;')
-    if prog.bc: tab.append('uint64_t aot_bc[%d] __attribute__((aligned(64))); const int aot_bc_n=%d; const uint32_t aot_bc_addr[]={%s};' % (len(allb), len(allb), ','.join('0x%x' % b[0].address for b in allb)))
+    if prog.bc: tab.append('uint64_t aot_bc[%d] __attribute__((aligned(64), visibility("hidden"))); const int aot_bc_n=%d; const uint32_t aot_bc_addr[]={%s};' % (len(allb), len(allb), ','.join('0x%x' % b[0].address for b in allb)))
     else: tab.append('uint64_t aot_bc[1]; const int aot_bc_n=0; const uint32_t aot_bc_addr[]={0};')
     tab.append('const uint64_t aot_image_base=0x%xULL, aot_entry=0x%xULL, aot_image_hash=0x%xULL; const int aot_nregions=%d;' % (rec.base, rec.entry, rec.image_hash, len(regions)))
     tab.append('const uint64_t aot_region_lo[]={%s};' % ','.join('0x%xULL' % r[0][0].address for r in regions))
