@@ -178,10 +178,22 @@ uint64_t aot_perf_ns(int k) {
   uint64_t t = k == 2 ? aot_perf_guest : k == 3 ? pf_proxy_ticks : 0, hz = aot_perf_hz();
   return (uint64_t)((double)t * 1e9 / (double)hz);
 }
-static uint64_t px_call(CPU *c, const PI *pi, int slot) {   /* timed wrapper around every guest->D3D call */
+static int px_perf_on(void) {
+  static int on = -1;
+  if (on < 0) {
 #ifdef AOT_RELEASE
-  return px_call_inner(c, pi, slot);
+    on = 0;
 #else
+    on = 1;
+#endif
+    const char *e = getenv("AOT_PERF_LOG");
+    if (e && *e) on = (e[0] != '0');
+    else { FILE *f = fopen("perf_log.txt", "r"); if (f) { int c_ = fgetc(f); on = (c_ == '1'); fclose(f); } }
+  }
+  return on;
+}
+static uint64_t px_call(CPU *c, const PI *pi, int slot) {   /* timed wrapper around every guest->D3D call */
+  if (!px_perf_on()) return px_call_inner(c, pi, slot);
   uint64_t t0 = aot_perf_ticks();
   uint64_t r = px_call_inner(c, pi, slot);
   uint64_t dt = aot_perf_ticks() - t0;
@@ -189,7 +201,6 @@ static uint64_t px_call(CPU *c, const PI *pi, int slot) {   /* timed wrapper aro
   int ti = (int)(pi - PIS); if (ti >= 0 && ti < 64) { pf_if_ticks[ti] += dt; pf_if_calls[ti]++; }
   if ((pf_calls & 255) == 0) pf_report();   /* the clock read inside costs about as much as a proxy call */
   return r;
-#endif
 }
 #define E_NOTIMPL_ 0x80004001u
 #define E_NOINTF_ 0x80004002u
