@@ -27,11 +27,11 @@ Integer ALU/shift/rotate/mul/div (incl. 128-bit), SSE/SSE2 scalar+common packed 
 Win64 calling convention for shims, calling guest code from shims (`aot_call`, used by `_initterm`), ~200 kernel32/CRT shims in `src/runtime/shims.c`.
 
 ## What does NOT work yet (be realistic about real games)
-- **Full graphics/audio/input/windowing**: D3D11 and D3D10 are constrained compatibility subsets, not general Direct3D-to-Vulkan support. D3D10 supports a core single-device vtable subset; geometry shaders, instancing, depth/stencil, predication, stream output, and many getters/resource methods remain unsupported. XInput, DirectSound, and most user32/gdi32 behavior are also missing.
-- x87 FPU, AVX/AVX2, most packed-integer SSE, SEH/C++ exceptions, `syscall`, self-modifying/packed/DRM code (Denuvo, VMProtect, Themida...), JIT code, loading arbitrary guest DLLs, and exes with non-default ImageBase collisions. `LoadLibrary`/`GetProcAddress` only resolve the runtime's explicitly registered DLL/API subset; unsupported modules and exports fail rather than receiving a success-shaped fallback.
+- **Graphics/audio/input/windowing**: PE32 (32-bit) games such as *Assassin's Creed* (DX10) use `src/runtime/dxvk_proxy.c` to forward D3D10/DXGI COM calls to real 64-bit DXVK (`3.1.1` / `2.4.1` / `1.9.2`) over Vulkan (with optional Mesa Turnip via `libadrenotools`), while the built-in D3D11/D3D10 layer (`win_gfx.c` / `gfx_backend.c`) remains a constrained fallback. XInput, WinMM/OpenSL ES audio, and user32/win32 windowing shims are supported; DirectSound and arbitrary guest DLL loading remain unsupported.
+- AVX/AVX2, most packed-integer SSE, full SEH/C++ exceptions, `syscall`, self-modifying/packed/DRM code (Denuvo, VMProtect, Themida...), JIT code, and exes with non-default ImageBase collisions. `LoadLibrary`/`GetProcAddress` only resolve the runtime's explicitly registered DLL/API subset.
 - Indirect jumps through tables the heuristic doesn't recognise stop with "undiscovered indirect jump target".
-- ARM64 weak memory model: only `lock`/`xchg`/`mfence` get barriers; multithreaded code needs more care.
-- Threads (`CreateThread`) are not implemented.
+- ARM64 weak memory model: `lock`/`xchg`/`mfence` get barriers; `AOT_CPU_PIN` can pin guest threads if lock-free hand-offs race.
+- Threads (`CreateThread`, `WaitForSingleObject`, `WaitForMultipleObjects`, futex-backed critical sections, mutexes, and semaphores) are implemented in `src/runtime/win_sys.c`.
 Typical workflow: run, read the first missing-import/instruction message, add the shim or instruction, repeat.
 
 ## PE dependency inspection and runtime resolution
@@ -278,3 +278,14 @@ Game-mode APKs (game.exe bundled by CI) no longer need the game copied into `And
 "All files access", then lets you pick the game folder with the system folder picker (the one that holds the .exe and data). The game
 runs in place with that folder as its working directory, and writes `aot_log.txt` into it (first failing import / unsupported instruction
 included). To pick a different folder, clear the app's data (or delete `Android/data/com.aot.game/files/game_dir.txt`).
+
+## ARM64 Assembly Backend, DXVK Proxy & Performance Tuning
+- **ARM64 assembly backend (`AOT_BACKEND=a64`, `src/transpiler/a64gen.py`)**: Translates PE32 x86 directly to AArch64 assembly with guest `eax..edi` in `x19..x26`, `XMM0-7` in `v16-v23`, packed flags in `x28`, a shadow return ring (`x29`) for both `ret` and `ret imm16` (`__stdcall`/`__thiscall`) returns, and a lock-free 2-entry `.bss` inline cache at indirect call/jump sites (`disp_site`) plus a fast-path `THUNK_BASE` (`0x6ff0xxxx`) check in `aot_a64_slow_ic`.
+- **Native SSE/x87/integer lowerings**: Supports scalar/packed float ops (including `minps`/`maxps`/`minpd`/`maxpd`, `rsqrtss`/`rsqrtps`/`rcpss`/`rcpps`, `pshufd`, `shufps`, `cmpeqps`..`cmpnleps`), x87 `st(0..7)` ops, `fist`/`fistp`, `cvttps2dq`, packed-int SSE2 (`padd*`, `psub*`, `pmullw`, `pcmp*`, `punpck*`), `rep movs*`/`rep stos*`, `rol`/`ror`, `pop [mem]`, `cwde`/`cbw`, and ARMv8.1 LSE `lock`-prefixed atomics. Untranslated instructions fall back to per-instruction `uf_<addr>` C helpers.
+- **PGO & release builds (`.github/workflows/release.yml`)**: Uses `pgo/heat.txt` to place hot blocks in `.text` and cold blocks in `.text.unlikely.aot`. Release builds pass `AOT_ICOUNT=0` (eliminating per-block instruction-counter stores), `AOT_RELEASE=1`, `AOT_NO_HEAPCHECK=1`, force `SyncInterval = 0` in `Present`, and skip per-call `px_call` timing/reporting.
+- **DXVK 32-to-64 proxy (`src/runtime/dxvk_proxy.c`)**: Wraps DXVK COM objects with low-4GB shadow buffers for `Map`/`Unmap` (with `O(1)` generation-based invalidation on `UpdateSubresource`/`Copy*` and cached `GetDesc` sizes), fast-paths occlusion/timestamp queries, and supports optional off-thread D3D10 command replay.
+- **Runtime config files (in the game folder)**:
+  - `fps_cap.txt`: target FPS cap (`60` default, `0` = uncapped).
+  - `render_thread.txt`: `1` / `on` to replay deferrable D3D10 draws, binds, and clears on a dedicated render thread (`0` default).
+  - `cpu_main.txt`: `0` to disable pinning the presenting thread to the prime cores (`1` default).
+  - `gpu_driver.txt`: `auto` (default), `system`, `turnip_a8xx`, `turnip_a7xx`, or `turnip_a8xx_patched`.
