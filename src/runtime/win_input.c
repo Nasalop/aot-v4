@@ -162,6 +162,7 @@ SYS(GetCursorPos) { if (A(0)) { ST(int32_t, A(0), mx); ST(int32_t, A(0) + 4, my)
    releases never count as motion, and until the game warps (menus, front end) the absolute mapping
    stays exactly as before. */
 static int mx_last, my_last, mx_seen, mx_warp;
+static volatile int32_t di_dx, di_dy;
 extern void aot_state_note(const char *tag, long val); extern volatile uint32_t aot_st_warps;
 SYS(SetCursorPos) { mx = (int32_t)A(0); my = (int32_t)A(1); mx_warp = 1; __atomic_add_fetch(&aot_st_warps, 1, __ATOMIC_RELAXED); return 1; }
 /* Windows keeps a display counter: the cursor shows while it is >= 0. The game hides it for play and shows it in menus, which makes this the cheapest "in a menu" signal. */
@@ -189,7 +190,10 @@ void aot_input_mouse(int kind, float x, float y) {   /* kind: 0 move, 1 left dow
   int py = view_known ? (int32_t)(y * (float)ch / (float)view_h) : (int32_t)y;
   if (kind == 5 || kind == 6) { mx_seen = 1; mx_last = px; my_last = py; return; }
   if (!mx_seen) { mx_seen = 1; mx_last = px; my_last = py; }
-  if (mx_warp) { if (kind == 0) { mx += px - mx_last; my += py - my_last; } }   /* pointer lock: motion only, position anchored where the game put it */
+  int32_t ddx = (kind == 0) ? (px - mx_last) : 0, ddy = (kind == 0) ? (py - my_last) : 0;
+  if (ddx) __atomic_add_fetch(&di_dx, ddx, __ATOMIC_RELAXED);
+  if (ddy) __atomic_add_fetch(&di_dy, ddy, __ATOMIC_RELAXED);
+  if (mx_warp) { mx += ddx; my += ddy; }   /* pointer lock: motion only, position anchored where the game put it */
   else { mx = px; my = py; }
   mx_last = px; my_last = py;
   uint64_t lp = (uint64_t)(uint16_t)mx | ((uint64_t)(uint16_t)my << 16), wp = (keys[1] ? 1 : 0) | (keys[2] ? 2 : 0);
@@ -227,10 +231,11 @@ void aot_input_dik(uint8_t out[256]) {
       fprintf(stderr, "[in] GetDeviceState(keyboard): %d key(s) reported down\n", down); } }
 }
 void aot_input_dimouse(int32_t *dx, int32_t *dy, uint8_t b[3]) {
-  static int32_t lx, ly; static int have; int32_t x = mx, y = my;
-  *dx = have ? x - lx : 0; *dy = have ? y - ly : 0; lx = x; ly = y; have = 1; b[0] = keys[1] ? 0x80 : 0; b[1] = keys[2] ? 0x80 : 0; b[2] = keys[4] ? 0x80 : 0;
+  *dx = __atomic_exchange_n(&di_dx, 0, __ATOMIC_RELAXED);
+  *dy = __atomic_exchange_n(&di_dy, 0, __ATOMIC_RELAXED);
+  b[0] = keys[1] ? 0x80 : 0; b[1] = keys[2] ? 0x80 : 0; b[2] = keys[4] ? 0x80 : 0;
   { static int n; if (n++ < 150) fprintf(stderr, "[in] GetDeviceState/GetDeviceData(mouse): pos=(%d,%d) delta=(%d,%d) buttons=%02x%02x%02x\n",
-      x, y, *dx, *dy, b[0], b[1], b[2]); }
+      mx, my, *dx, *dy, b[0], b[1], b[2]); }
 }
 /* ---- XInput ---- */
 static AotPad pad; static int pad_on, pad_present, pad_enabled = 1; static uint32_t pad_packet;
