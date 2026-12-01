@@ -1069,14 +1069,14 @@ class Prog:
         ent = cache.get(tgt, 0)
         if ent == 0:
             ent = None; seq = []; x = tgt
-            for _ in range(11):
+            for _ in range(getattr(s.g, 'INL_MAX', 6) + 1):
                 ins = s.g.rec.decode(x)
                 if ins is None or not s.g.rec.in_text(x): break
                 mn = ins.mnemonic.split()[-1]
                 if mn == 'ret':
                     if len(ins.operands) <= 1 and 0xF3 not in ins.prefix: ent = (seq, ins)
                     break
-                if not s.g._inl_ok(ins) or ins.address in s.special: break
+                if not s.g._inl_ok(ins) or ins.address in s.special or mn in ('push', 'pop') or mn.startswith('f'): break
                 seq.append(ins); x += ins.size
             cache[tgt] = ent
         if not ent: return False
