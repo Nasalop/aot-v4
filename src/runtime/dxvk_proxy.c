@@ -3,6 +3,10 @@
 #endif
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 /* PE32 guest -> 64-bit DXVK D3D10/DXGI proxy. Guest COM objects are PX wrappers whose vtable thunks (generated from the DXVK headers,
    d3d10_proxy_gen.inc) convert the guest stdcall frame (32-bit values, 32-bit pointers, 32-bit-layout structs) into a call on the real
    host COM object loaded from libdxvk_*.so. Guest memory is identity-mapped below 4 GB, so POD pointers pass through unchanged. */
@@ -70,7 +74,7 @@ static void px_frame_cap(void) {
   if (!next || now > next + 4 * iv) next = now;           /* first frame, or we fell behind: restart the schedule instead of racing to catch up */
   next += iv;
   if (now < next) { struct timespec ts = { (time_t)(next / 1000000000ull), (long)(next % 1000000000ull) };
-    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL); }
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == -1 && errno == EINTR) {} }
 }
 #include <sched.h>
 #include "d3d10_proxy_gen.inc"
@@ -206,7 +210,7 @@ static uint64_t px_call(CPU *c, const PI *pi, int slot) {   /* timed wrapper aro
 #define E_NOINTF_ 0x80004002u
 #define MAGIC 0x50583130u
 static uint32_t g_sv_gen = 1;
-typedef struct { void *g, *h; size_t sz, cached_sz; uint32_t sub, type, cached_sub; void *spare; size_t spcap, gcap; uint32_t sv_gen; } Shadow;   /* sv_gen == g_sv_gen: the shadow still mirrors the host for its subresource */   /* spare: a retained low-memory block reused by the next Map (no allocator round trip per Map/Unmap) */
+typedef struct { void *g, *h; size_t sz, cached_sz; uint32_t sub, type, cached_sub; void *spare, *clean; size_t spcap, gcap, clean_cap, clean_sz; uint32_t sv_gen, clean_sub; } Shadow;   /* sv_gen == g_sv_gen: the shadow still mirrors the host for its subresource */   /* spare: a retained low-memory block reused by the next Map (no allocator round trip per Map/Unmap) */
 /* The guest-visible object is only {vtable, magic, id}; everything the host side relies on (host pointer, interface, map shadows) lives in host memory,
    so guest code that scribbles on a COM object (intrusive refcounts at +4/+8, ...) cannot corrupt it. */
 typedef struct { void **vt; uint32_t magic, id; } GO;
@@ -258,6 +262,7 @@ static void unwrap_dead(PX *p) {
   pthread_mutex_lock(&mu);
   unsigned i = (unsigned)((((uintptr_t)p->host >> 4) ^ (unsigned)(p->pi - PIS) * 0x9E37u)) & (TN - 1);
   for (unsigned n = 0; n < TN && tab[i].h; n++, i = (i + 1) & (TN - 1)) if ((uint32_t)(uintptr_t)tab[i].px == p->gaddr) { tab[i].h = (void *)1; break; }
+  for (int k = 0; k < 4; k++) { if (p->sh[k].spare) { aot_gfree(p->sh[k].spare); p->sh[k].spare = NULL; } if (p->sh[k].clean) { free(p->sh[k].clean); p->sh[k].clean = NULL; } }
   pthread_mutex_unlock(&mu);
 }
 static int ti_by_guid(const uint8_t *g) { for (int i = 0; i < NPI; i++) if (!memcmp(PIS[i].guid, g, 16)) return i; return -1; }
@@ -270,12 +275,16 @@ static void *hostof(uint32_t g) {
 }
 typedef uint64_t (*GF)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, float, float, float, float,
                        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-static uint64_t hcall(void *o, int slot, const uint64_t *iv, int ni, const float *fv) {   /* iv[0] is the object */
-  /* Only the argument slots the callee reads matter; zeroing all 256 bytes on every D3D call was dead work. */
-  uint64_t a[24]; memcpy(a, iv, (size_t)ni * 8); if (ni < 24) memset(a + ni, 0, (size_t)(24 - ni) * 8); (void)o;
+static inline uint64_t hcall(void *o, int slot, uint64_t *iv, int ni, const float *fv) {   /* iv[0] is the object */
+  (void)o;
   void **hvt = *(void ***)iv[0];
-  if (!hvt) { fprintf(stderr, "[dxvk] host object %#llx has no vtable (slot %d)\n", (unsigned long long)iv[0], slot); return 0x80004005u; }
+  if (__builtin_expect(!hvt, 0)) { fprintf(stderr, "[dxvk] host object %#llx has no vtable (slot %d)\n", (unsigned long long)iv[0], slot); return 0x80004005u; }
   GF f = (GF)hvt[slot];
+  if (__builtin_expect(ni <= 8, 1)) {
+    for (int i = ni; i < 8; i++) iv[i] = 0;
+    return f(iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], fv[0], fv[1], fv[2], fv[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  }
+  uint64_t a[24]; memcpy(a, iv, (size_t)ni * 8); if (ni < 24) memset(a + ni, 0, (size_t)(24 - ni) * 8);
   return f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], fv[0], fv[1], fv[2], fv[3], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]);
 }
 /* ---- render thread -------------------------------------------------------------------------------------------------------------------------
@@ -384,6 +393,57 @@ static void m_report(void) {
           (double)m_up / 1048576.0 * 1000.0 / (double)(t - t0), (double)m_down / 1048576.0 * 1000.0 / (double)(t - t0));
   t0 = t; m_n = 0; m_up = m_down = 0;
 }
+enum {
+  MF_MAP = 1 << 0, MF_UNMAP = 1 << 1, MF_RO = 1 << 2, MF_DST_INV = 1 << 3,
+  MF_CREATE_BUF = 1 << 4, MF_CREATE_Q = 1 << 5, MF_GETDATA = 1 << 6, MF_PRESENT = 1 << 7, MF_RELEASE = 1 << 8
+};
+static uint16_t px_mflags[64][256];
+static uint16_t px_compute_mf(const PM *m) {
+  uint16_t f = 0; const char *nm = m->name;
+  if (nm[0] == 'M' && !strcmp(nm, "Map")) f |= MF_MAP;
+  else if (nm[0] == 'U' && !strcmp(nm, "Unmap")) f |= MF_UNMAP;
+  else if (!strcmp(nm, "AddRef") || !strcmp(nm, "QueryInterface") || !strcmp(nm, "GetDesc") || !strcmp(nm, "GetType") || !strcmp(nm, "GetDevice")) f |= MF_RO;
+  else if (!strcmp(nm, "Release")) f |= MF_RO | MF_RELEASE;
+  if ((nm[0] == 'U' && !strcmp(nm, "UpdateSubresource")) || (nm[0] == 'C' && !strncmp(nm, "Copy", 4)) || (nm[0] == 'R' && !strcmp(nm, "ResolveSubresource"))) f |= MF_DST_INV;
+  if (nm[0] == 'C' && !strcmp(nm, "CreateBuffer")) f |= MF_CREATE_BUF;
+  if (nm[0] == 'C' && (!strcmp(nm, "CreateQuery") || !strcmp(nm, "CreatePredicate"))) f |= MF_CREATE_Q;
+  if (nm[0] == 'G' && !strcmp(nm, "GetData") && m->n >= 3) f |= MF_GETDATA;
+  if (nm[0] == 'P' && !strcmp(nm, "Present") && m->n >= 1) f |= MF_PRESENT;
+  return f;
+}
+static inline int px_chunk_eq64(const uint8_t *a, const uint8_t *b) {
+#ifdef __aarch64__
+  uint64x2_t d0 = veorq_u64(vld1q_u64((const uint64_t *)a), vld1q_u64((const uint64_t *)b));
+  uint64x2_t d1 = veorq_u64(vld1q_u64((const uint64_t *)(a + 16)), vld1q_u64((const uint64_t *)(b + 16)));
+  uint64x2_t d2 = veorq_u64(vld1q_u64((const uint64_t *)(a + 32)), vld1q_u64((const uint64_t *)(b + 32)));
+  uint64x2_t d3 = veorq_u64(vld1q_u64((const uint64_t *)(a + 48)), vld1q_u64((const uint64_t *)(b + 48)));
+  uint64x2_t u = vorrq_u64(vorrq_u64(d0, d1), vorrq_u64(d2, d3));
+  return (vgetq_lane_u64(u, 0) | vgetq_lane_u64(u, 1)) == 0;
+#else
+  return memcmp(a, b, 64) == 0;
+#endif
+}
+static size_t px_flush_dirty(uint8_t *dst_wc, uint8_t *clean, const uint8_t *src, size_t sz) {
+  size_t written = 0, i = 0;
+  while (i + 64 <= sz) {
+    if (px_chunk_eq64(src + i, clean + i)) { i += 64; continue; }
+    size_t st = i; i += 64;
+    while (i + 64 <= sz && !px_chunk_eq64(src + i, clean + i)) i += 64;
+    size_t len = i - st;
+    memcpy(dst_wc + st, src + st, len);
+    memcpy(clean + st, src + st, len);
+    written += len;
+  }
+  if (i < sz) {
+    size_t rem = sz - i;
+    if (memcmp(src + i, clean + i, rem) != 0) {
+      memcpy(dst_wc + i, src + i, rem);
+      memcpy(clean + i, src + i, rem);
+      written += rem;
+    }
+  }
+  return written;
+}
 static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
   /* IDXGIOutput::GetDisplayModeList (slot 8) and FindClosestMatchingMode (slot 9) are answered here instead of
      being forwarded. The Vulkan surface reports only its own size, so the in-game resolution setting had exactly
@@ -423,34 +483,51 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
   static int ntr; PX *o = px_of(A(0));
   if (slot < 0 || slot >= pi->nm) { fprintf(stderr, "[dxvk] %s: bad slot %d (table has %d)\n", pi->name, slot, pi->nm); return E_NOTIMPL_; }
   const PM *m = &pi->m[slot];
-  static uint8_t seen[64][256]; int ti_ = (int)(pi - PIS); int first = ti_ < 64 && slot < 256 && !seen[ti_][slot]++;
-  if (first || ntr < 20) { ntr++; fprintf(stderr, "[dxvk] #%d %s::%s this=%#x host=%p\n", ntr, pi->name, m->name, (unsigned)A(0), o ? o->host : NULL); }
-  if (!o) { const uint32_t *w = (const uint32_t *)(uintptr_t)A(0); fprintf(stderr, "[dxvk] %s::%s called on a non-proxy object %#x [%#x %#x %#x %#x]\n", pi->name, m->name, (unsigned)A(0), w?w[0]:0, w?w[1]:0, w?w[2]:0, w?w[3]:0); return E_NOTIMPL_; }
+  static uint8_t seen[64][256]; int ti_ = (int)(pi - PIS);
+  int first = __builtin_expect(ti_ < 64 && slot < 256 && !seen[ti_][slot], 0);
+  if (__builtin_expect(first || ntr < 20, 0)) {
+    if (first) { seen[ti_][slot] = 1; px_mflags[ti_][slot] = px_compute_mf(m); }
+    ntr++; fprintf(stderr, "[dxvk] #%d %s::%s this=%#x host=%p\n", ntr, pi->name, m->name, (unsigned)A(0), o ? o->host : NULL);
+  }
+  uint16_t mf = (ti_ >= 0 && ti_ < 64 && slot < 256) ? px_mflags[ti_][slot] : px_compute_mf(m);
+  if (__builtin_expect(!o, 0)) { const uint32_t *w = (const uint32_t *)(uintptr_t)A(0); fprintf(stderr, "[dxvk] %s::%s called on a non-proxy object %#x [%#x %#x %#x %#x]\n", pi->name, m->name, (unsigned)A(0), w?w[0]:0, w?w[1]:0, w?w[2]:0, w?w[3]:0); return E_NOTIMPL_; }
   if (rt_inline > 0) rt_inline--;
   int dk = rt_enabled() && !rt_inline && rt_deferrable(pi, m);
   if (!dk) rt_drain();   /* everything that is not replayed on the render thread first lets the queued calls finish: DXVK sees the game's own order, one thread at a time */
-  uint8_t ar[8192]; size_t ap = 0; uint64_t iv[32]; float fv[4] = { 0 }; int ni = 0, nf = 0, np = 0; void *ot[8]; int nt = 0; Post post[8];
-  /* Anything other than Map/Unmap may make the host contents of this resource differ from the shadow
-     (copies into it, UpdateSubresource, GPU use), so the shadow stops being a usable mirror. */
-  if (!(m->name[0] == 'M' && !strcmp(m->name, "Map")) && !(m->name[0] == 'U' && !strcmp(m->name, "Unmap")))
+  uint8_t ar[1024]; size_t ap = 0; uint64_t iv[32]; float fv[4] = { 0 }; int ni = 0, nf = 0, np = 0; void *ot[8]; int nt = 0; Post post[8];
+  /* Anything other than Map/Unmap/non-mutating COM calls may make the host contents differ from the shadow. */
+  if (!(mf & (MF_MAP | MF_UNMAP | MF_RO)))
     for (int i = 0; i < 4; i++) o->sh[i].sv_gen = 0;
-  if ((m->name[0] == 'U' && !strcmp(m->name, "UpdateSubresource")) || (m->name[0] == 'C' && !strncmp(m->name, "Copy", 4)) || (m->name[0] == 'R' && !strcmp(m->name, "ResolveSubresource"))) {
+  if (mf & MF_DST_INV) {
     PX *dst_px = A(1) ? px_of(A(1)) : NULL;
     if (dst_px) for (int i = 0; i < 4; i++) dst_px->sh[i].sv_gen = 0;
   }
-#define ALLOC(sz) ({ size_t _s = ((sz) + 15) & ~15u; if (ap + _s > sizeof ar) { fprintf(stderr, "[dxvk] %s::%s: argument too large for marshalling arena\n", pi->name, m->name); return E_NOTIMPL_; } void *_p = ar + ap; ap += _s; memset(_p, 0, _s); _p; })
-  if (m->name[0] == 'U' && !strcmp(m->name, "Unmap")) {   /* flush a low-memory shadow back into the host mapping */
+#define ALLOC(sz) ({ size_t _s = ((sz) + 15) & ~15u; if (__builtin_expect(ap + _s > sizeof ar, 0)) { fprintf(stderr, "[dxvk] %s::%s: argument too large for marshalling arena\n", pi->name, m->name); return E_NOTIMPL_; } void *_p = ar + ap; ap += _s; memset(_p, 0, _s); _p; })
+  if (mf & MF_UNMAP) {   /* flush a low-memory shadow back into the host mapping */
     uint32_t sub = m->n ? A(1) : 0;
     for (int i = 0; i < 4; i++) if (o->sh[i].g && o->sh[i].sub == sub) { Shadow *s = &o->sh[i];
-      if (s->type != 1) { memcpy(s->h, s->g, s->sz); m_down += s->sz; }   /* READ maps wrote nothing back */
+      if (s->type == 1) {
+        /* READ maps wrote nothing back */
+      } else if (s->type == 4) {
+        memcpy(s->h, s->g, s->sz); m_down += s->sz;
+        if (s->clean && s->clean_cap >= s->sz) { memcpy(s->clean, s->g, s->sz); s->clean_sz = s->sz; s->clean_sub = s->sub; }
+      } else if (s->clean && s->clean_sz == s->sz && s->clean_sub == s->sub && s->sv_gen == g_sv_gen) {
+        m_down += px_flush_dirty((uint8_t *)s->h, (uint8_t *)s->clean, (const uint8_t *)s->g, s->sz);
+      } else {
+        if (s->sz <= (4u << 20)) {
+          if (!s->clean || s->clean_cap < s->sz) { free(s->clean); s->clean = malloc(s->sz); s->clean_cap = s->clean ? s->sz : 0; }
+          if (s->clean) { memcpy(s->clean, s->g, s->sz); s->clean_sz = s->sz; s->clean_sub = s->sub; }
+        }
+        memcpy(s->h, s->g, s->sz); m_down += s->sz;
+      }
       if (!s->spare && s->gcap <= (4u << 20)) { s->spare = s->g; s->spcap = s->gcap; } else { aot_gfree(s->g); s->sv_gen = 0; } s->g = NULL; m_n++; m_report(); break; }
   }
-  if (m->name[0] == 'C' && !strcmp(m->name, "CreateBuffer") && A(1) && LD(uint32_t, A(1)) == 0) {
+  if ((mf & MF_CREATE_BUF) && A(1) && LD(uint32_t, A(1)) == 0) {
     /* The game asks for a zero-size buffer (a shader without constant buffers); native D3D10 drivers tolerated this, DXVK rejects it. Give it the smallest valid buffer instead of a NULL the game does not check. */
     static int warned; if (!warned++) fprintf(stderr, "[dxvk] CreateBuffer with ByteWidth 0 (usage=%u bind=%#x): substituting a 16-byte buffer\n", LD(uint32_t, A(1) + 4), LD(uint32_t, A(1) + 8));
     ST(uint32_t, A(1), 16);
   }
-  int new_qtype = 0; if (m->name[0] == 'C' && (!strcmp(m->name, "CreateQuery") || !strcmp(m->name, "CreatePredicate")) && A(1)) new_qtype = (int)LD(uint32_t, A(1)) + 1;
+  int new_qtype = 0; if ((mf & MF_CREATE_Q) && A(1)) new_qtype = (int)LD(uint32_t, A(1)) + 1;
   iv[ni++] = (uint64_t)(uintptr_t)o->host;
   for (int i = 0; i < m->n; i++) {
     uint32_t v = A(i + 1); char k = m->k[i];
@@ -473,9 +550,9 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
     default: fprintf(stderr, "[dxvk] %s::%s is not supported by the 32->64 proxy\n", pi->name, m->name); return m->ret ? E_NOTIMPL_ : 0;
     }
   }
-  int is_gd = m->name[0] == 'G' && !strcmp(m->name, "GetData") && ni >= 4;
+  int is_gd = (mf & MF_GETDATA) && ni >= 4;
   if (is_gd) iv[3] &= ~1ull;   /* D3D10_ASYNC_GETDATA_DONOTFLUSH: native drivers still make progress on their own, DXVK only submits work on a flush, so the game polls forever */
-  int is_present = m->name[0] == 'P' && !strcmp(m->name, "Present") && ni >= 2;
+  int is_present = (mf & MF_PRESENT) && ni >= 2;
   if (is_present) iv[1] = 0;   /* no vsync wait: SyncInterval 0 (the game asks for 1, which makes every frame a multiple of the refresh period) */
   uint64_t pt0 = is_present ? px_now_ns() : 0;
   uint64_t r;
@@ -555,6 +632,7 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
            READ/WRITE/READ_WRITE - the app may read, so the current contents must be there. */
       if (q->type == 4) { }
       else if (q->type == 5 && reused && sp_->sv_gen == g_sv_gen && sp_->sub == q->sub) { }   /* only a retained block still holds the host contents; a fresh one is garbage */
+      else if (sp_->clean && sp_->clean_sz == sz && sp_->clean_sub == q->sub && sp_->sv_gen == g_sv_gen) { memcpy(g, sp_->clean, sz); }
       else { memcpy(g, hp, sz); m_up += sz; }
       if (!m_logged) { m_logged = 1; fprintf(stderr, "[dxvk] Map: DISCARD maps are not zero-filled; NO_OVERWRITE maps skip the up-copy while the shadow is current\n"); }
       sp_->g = g; sp_->h = hp; sp_->sz = sz; sp_->sub = q->sub; sp_->type = q->type; sp_->gcap = gcap; sp_->sv_gen = g_sv_gen;
@@ -563,7 +641,7 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
     }
   }
   (void)ok;
-  if (m->name[0] == 'R' && !strcmp(m->name, "Release") && (uint32_t)r == 0) unwrap_dead(o);
+  if ((mf & MF_RELEASE) && (uint32_t)r == 0) unwrap_dead(o);
   return m->ret ? (uint32_t)r : 0;
 }
 /* ---- creation: D3D10CreateDeviceAndSwapChain -> real DXVK ---- */
