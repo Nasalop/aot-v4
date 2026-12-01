@@ -395,7 +395,7 @@ static void m_report(void) {
 }
 enum {
   MF_MAP = 1 << 0, MF_UNMAP = 1 << 1, MF_RO = 1 << 2, MF_DST_INV = 1 << 3,
-  MF_CREATE_BUF = 1 << 4, MF_CREATE_Q = 1 << 5, MF_GETDATA = 1 << 6, MF_PRESENT = 1 << 7, MF_RELEASE = 1 << 8
+  MF_CREATE_BUF = 1 << 4, MF_CREATE_Q = 1 << 5, MF_GETDATA = 1 << 6, MF_PRESENT = 1 << 7, MF_RELEASE = 1 << 8, MF_FASTVOID = 1 << 9
 };
 static uint16_t px_mflags[64][256];
 static uint16_t px_compute_mf(const PM *m) {
@@ -409,6 +409,11 @@ static uint16_t px_compute_mf(const PM *m) {
   if (nm[0] == 'C' && (!strcmp(nm, "CreateQuery") || !strcmp(nm, "CreatePredicate"))) f |= MF_CREATE_Q;
   if (nm[0] == 'G' && !strcmp(nm, "GetData") && m->n >= 3) f |= MF_GETDATA;
   if (nm[0] == 'P' && !strcmp(nm, "Present") && m->n >= 1) f |= MF_PRESENT;
+  if (!m->ret && !f && m->n <= 7) {
+    int ok_fv = 1;
+    for (int i = 0; i < m->n; i++) { char k = m->k[i]; if (k != 'u' && k != 'v' && k != 'o' && k != 'f') { ok_fv = 0; break; } }
+    if (ok_fv) f |= MF_FASTVOID;
+  }
   return f;
 }
 static inline int px_chunk_eq64(const uint8_t *a, const uint8_t *b) {
@@ -494,6 +499,19 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
   if (rt_inline > 0) rt_inline--;
   int dk = rt_enabled() && !rt_inline && rt_deferrable(pi, m);
   if (!dk) rt_drain();   /* everything that is not replayed on the render thread first lets the queued calls finish: DXVK sees the game's own order, one thread at a time */
+  if (__builtin_expect((mf & MF_FASTVOID) && !dk, 1)) {
+    for (int i = 0; i < 4; i++) o->sh[i].sv_gen = 0;
+    uint64_t iv[8]; float fv[4] = { 0 }; int ni = 0, nf = 0;
+    iv[ni++] = (uint64_t)(uintptr_t)o->host;
+    for (int i = 0; i < m->n; i++) {
+      uint32_t v = A(i + 1); char k = m->k[i];
+      if (k == 'o') iv[ni++] = (uint64_t)(uintptr_t)hostof(v);
+      else if (k == 'f') memcpy(&fv[nf++], &v, 4);
+      else iv[ni++] = v;
+    }
+    hcall(o->host, slot, iv, ni, fv);
+    return 0;
+  }
   uint8_t ar[1024]; size_t ap = 0; uint64_t iv[32]; float fv[4] = { 0 }; int ni = 0, nf = 0, np = 0; void *ot[8]; int nt = 0; Post post[8];
   /* Anything other than Map/Unmap/non-mutating COM calls may make the host contents differ from the shadow. */
   if (!(mf & (MF_MAP | MF_UNMAP | MF_RO)))
