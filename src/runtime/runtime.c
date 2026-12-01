@@ -18,6 +18,7 @@
 
 typedef struct { shim_fn fn; char name[160]; int pop, fp; } Thunk;
 static Thunk thunks[MAXTHUNK]; static int nthunks = 2;
+uint8_t aot_imp_kind[MAXTHUNK];
 static uint64_t g_stack_top;
 const char *g_exe_path; char g_cmdline[1024] = "game.exe";
 uint64_t g_image_base;
@@ -99,6 +100,18 @@ static void bind_thunks(uint8_t *img, const char *dll, uint32_t oft,
       fprintf(stderr, "[aot] missing import %s\n", t->name);
     else if (t->fn && verbose && aot_import_is_placeholder(dll, nm))
       fprintf(stderr, "[aot] import uses placeholder shim %s\n", t->name);
+    if (aot_is_pe32 && t->fn) {
+      uint8_t fk = 0;
+      if (!strcmp(nm, "TlsGetValue") || !strcmp(nm, "FlsGetValue")) fk = 1;
+      else if (!strcmp(nm, "GetCurrentThreadId")) fk = 2;
+#ifdef AOT_RELEASE
+      else if (!strcmp(nm, "EnterCriticalSection")) fk = 3;
+      else if (!strcmp(nm, "LeaveCriticalSection")) fk = 4;
+#endif
+      else if (!strcmp(nm, "InterlockedIncrement")) fk = 5;
+      else if (!strcmp(nm, "InterlockedDecrement")) fk = 6;
+      aot_imp_kind[nthunks] = fk;
+    }
     uint64_t address = THUNK_BASE + (uint64_t)nthunks * THUNK_SZ;
     nthunks++;
     memcpy(img + ft + ps * k, &address, ps);
@@ -922,7 +935,7 @@ int main(int argc, char **argv) {
     size_t ssz = u32(file, opt + 72); if (ssz < (4u << 20)) ssz = 4u << 20; if (ssz > (64u << 20)) ssz = 64u << 20;
     uint8_t *stk = gstack_new(ssz, 256u << 10); if (!stk) { fprintf(stderr, "[aot] cannot allocate 32-bit guest stack\n"); return 2; }
     ST(uint32_t, teb + 0x00, 0xFFFFFFFFu); ST(uint32_t, teb + 0x04, (uint64_t)stk + ssz); ST(uint32_t, teb + 0x08, stk); ST(uint32_t, teb + 0x18, teb);
-    ST(uint32_t, teb + 0x20, 1); ST(uint32_t, teb + 0x24, 1); ST(uint32_t, teb + 0x2C, slots); ST(uint32_t, teb + 0x30, peb); ST(uint32_t, peb + 0x08, base);
+    ST(uint32_t, teb + 0x20, 1); { extern void aot_set_cur_tid(uint32_t); aot_set_cur_tid(1); } ST(uint32_t, teb + 0x24, 1); ST(uint32_t, teb + 0x2C, slots); ST(uint32_t, teb + 0x30, peb); ST(uint32_t, peb + 0x08, base);
     c = calloc(1, sizeof(CPU)); c->gs = (uint64_t)teb; c->fcw = 0x37F; c->mxcsr = 0x1f80; g_peb_addr = (uint64_t)peb; g_stack_top = (uint64_t)stk + ssz;
     uint32_t sp = (uint32_t)(((uint64_t)stk + ssz - 0x100) & ~15ULL) - 4; ST(uint32_t, sp, THUNK_BASE + EXIT_IDX * THUNK_SZ); c->r[4] = sp;
   } else {
