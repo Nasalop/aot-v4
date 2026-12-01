@@ -1069,7 +1069,7 @@ class Prog:
         ent = cache.get(tgt, 0)
         if ent == 0:
             ent = None; seq = []; x = tgt
-            for _ in range(getattr(s.g, 'INL_MAX', 6) + 1):
+            for _ in range(11):
                 ins = s.g.rec.decode(x)
                 if ins is None or not s.g.rec.in_text(x): break
                 mn = ins.mnemonic.split()[-1]
