@@ -1094,7 +1094,7 @@ def core_asm(prog, nregions):
          '.Lfi_3r:', 'ldr w2, [x0, #8]', 'add w2, w2, #1', 'str w2, [x0, #8]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
          '.Lfi_4:', 'cmp w10, #4', 'b.ne .Lfi_5',
          'ldr w0, [x23, #4]', 'ldr w1, [x0, #8]', 'subs w1, w1, #1', 'b.gt .Lfi_4r',
-         'ldr w2, [x0, #4]', 'cbnz w2, .Lsl_cimp', 'str wzr, [x0, #8]', 'stlr wzr, [x0, #12]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         'ldr w2, [x0, #4]', 'cbnz w2, .Lsl_cimp', 'str wzr, [x0, #8]', 'add x12, x0, #12', 'stlr wzr, [x12]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
          '.Lfi_4r:', 'str w1, [x0, #8]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
          '.Lfi_5:', 'cmp w10, #5', 'b.ne .Lfi_6',
          'ldr w0, [x23, #4]', 'mov w1, #1', 'ldaddal w1, w19, [x0]', 'add w19, w19, #1', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
