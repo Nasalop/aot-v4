@@ -281,6 +281,14 @@ class Blk:
             raise Fn()
         if mn == 'fnstcw' and n == 1 and ops[0].type == 3 and ops[0].size == 2: s.e('ldrh w0, [x27, #%d]' % s.FCW); s.e('strh w0, %s' % s.addr(ops[0], al=2)); return
         if mn == 'fldcw' and n == 1 and ops[0].type == 3 and ops[0].size == 2: s.e('ldrh w0, %s' % s.addr(ops[0], al=2)); s.e('strh w0, [x27, #%d]' % s.FCW); return
+        if mn == 'frndint' and n == 0:
+            a = s.fslot(0, 0); l_rz = s.lab(); l_rm = s.lab(); l_rp = s.lab(); l_st = s.lab()
+            s.e('ldr d0, %s' % a, 'ldrh w1, [x27, #%d]' % s.FCW, 'ubfx w1, w1, #10, #2',
+                'cbnz w1, %s' % l_rz, 'frintn d0, d0', 'b %s' % l_st,
+                '%s:' % l_rz, 'cmp w1, #3', 'b.ne %s' % l_rm, 'frintz d0, d0', 'b %s' % l_st,
+                '%s:' % l_rm, 'cmp w1, #1', 'b.ne %s' % l_rp, 'frintm d0, d0', 'b %s' % l_st,
+                '%s:' % l_rp, 'frintp d0, d0',
+                '%s:' % l_st, 'str d0, %s' % a); return
         if mn in ('fist', 'fistp') and n == 1 and ops[0].type == 3 and ops[0].size in (2, 4):
             o = ops[0]; a = s.fslot(0, 0); s.e('ldr d0, %s' % a)
             l_nan = s.lab(); l_rz = s.lab(); l_rm = s.lab(); l_rp = s.lab(); l_ok = s.lab(); l_st = s.lab()
@@ -919,6 +927,10 @@ class Prog:
                 c = b[q]; cm = c.mnemonic; isj = jcc and c is last
                 if isj: cc = lm[1:]
                 elif c.address in s.special: break
+                elif cm in ('mov', 'lea', 'push', 'pop', 'nop'):
+                    try: T.o = []; T.ftv = False; T.gb = None; T.ins(c, set())
+                    except Fn: break
+                    q += 1; continue
                 elif cm.startswith('set'): cc = cm[3:]
                 elif cm.startswith('cmov'): cc = cm[4:]
                 else: break
@@ -1067,7 +1079,28 @@ def core_asm(prog, nregions):
     o += mov32('w10', prog.mulc) + ['mul w10, w9, w10', 'lsr w10, w10, #%d' % sh, 'adrp x13, aot_a64_tab',
          '.Lsl_loop:', 'add x11, x13, x10, lsl #4', 'ldr w12, [x11]', 'cbz w12, .Lsl_miss', 'cmp w12, w9', 'b.eq .Lsl_hit', 'add w10, w10, #1', 'and w10, w10, #%d' % mask, 'b .Lsl_loop',
          '.Lsl_hit:', 'ldr x12, [x11, #8]', 'cbz x14, .Lsl_go', 'ldr x15, [x14]', 'str x15, [x14, #8]', 'sub x10, x12, x13', 'lsl x10, x10, #32', 'uxtw x11, w9', 'orr x10, x10, x11', 'str x10, [x14]', '.Lsl_go:', 'br x12',
-         '.Lsl_miss:', 'str x9, [sp, #-16]!', 'stp x19, x20, [x27]', 'stp x21, x22, [x27, #16]', 'stp x23, x24, [x27, #32]', 'stp x25, x26, [x27, #48]',
+         '.Lsl_miss:',
+         'movz w10, #0x6ff0, lsl #16', 'sub w10, w9, w10', 'cmp w10, #0x20000', 'b.hs .Lsl_cimp',
+         'lsr w10, w10, #4', 'adrp x11, aot_imp_kind', 'add x11, x11, #:lo12:aot_imp_kind', 'ldrb w10, [x11, x10]', 'cbz w10, .Lsl_cimp',
+         'cmp w10, #1', 'b.ne .Lfi_2',
+         'ldr w0, [x23, #4]', 'cmp w0, #64', 'b.hs .Lsl_cimp', 'ldr x11, [x27, #736]', 'ldr w11, [x11, #0x2c]', 'cbz w11, .Lsl_cimp',
+         'ldr w19, [x11, x0, lsl #2]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         '.Lfi_2:', 'cmp w10, #2', 'b.ne .Lfi_3',
+         'ldr x11, [x27, #736]', 'ldr w19, [x11, #0x20]', 'ldr w9, [x23], #4', 'b aot_a64_retpop',
+         '.Lfi_3:', 'cmp w10, #3', 'b.ne .Lfi_4',
+         'ldr w0, [x23, #4]', 'ldr x11, [x27, #736]', 'ldr w1, [x11, #0x20]', 'ldr w2, [x0, #12]', 'cmp w2, w1', 'b.eq .Lfi_3r',
+         'mov w2, #0', 'add x12, x0, #12', 'casal w2, w1, [x12]', 'cbnz w2, .Lsl_cimp',
+         'mov w2, #1', 'str w2, [x0, #8]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         '.Lfi_3r:', 'ldr w2, [x0, #8]', 'add w2, w2, #1', 'str w2, [x0, #8]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         '.Lfi_4:', 'cmp w10, #4', 'b.ne .Lfi_5',
+         'ldr w0, [x23, #4]', 'ldr w1, [x0, #8]', 'subs w1, w1, #1', 'b.gt .Lfi_4r',
+         'ldr w2, [x0, #4]', 'cbnz w2, .Lsl_cimp', 'str wzr, [x0, #8]', 'stlr wzr, [x0, #12]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         '.Lfi_4r:', 'str w1, [x0, #8]', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         '.Lfi_5:', 'cmp w10, #5', 'b.ne .Lfi_6',
+         'ldr w0, [x23, #4]', 'mov w1, #1', 'ldaddal w1, w19, [x0]', 'add w19, w19, #1', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         '.Lfi_6:',
+         'ldr w0, [x23, #4]', 'mov w1, #-1', 'ldaddal w1, w19, [x0]', 'sub w19, w19, #1', 'ldr w9, [x23], #8', 'b aot_a64_retpop',
+         '.Lsl_cimp:', 'str x9, [sp, #-16]!', 'stp x19, x20, [x27]', 'stp x21, x22, [x27, #16]', 'stp x23, x24, [x27, #32]', 'stp x25, x26, [x27, #48]',
          'bl aot_a64_xst', 'mov x0, x27', 'mov w1, w9', 'bl aot_a64_imp_c', 'bl aot_a64_xld',
          'ldr w19, [x27]', 'ldr w20, [x27, #8]', 'ldr w21, [x27, #16]', 'ldr w22, [x27, #24]', 'ldr w23, [x27, #32]', 'ldr w24, [x27, #40]', 'ldr w25, [x27, #48]', 'ldr w26, [x27, #56]',
          'ldr x9, [sp], #16', 'cbz w0, aot_a64_exit', 'mov w9, w0',
