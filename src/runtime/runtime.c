@@ -18,7 +18,7 @@
 
 typedef struct { shim_fn fn; char name[160]; int pop, fp; } Thunk;
 static Thunk thunks[MAXTHUNK]; static int nthunks = 2;
-uint8_t aot_imp_kind[MAXTHUNK];
+uint8_t aot_imp_kind[MAXTHUNK] __attribute__((visibility("hidden")));
 static uint64_t g_stack_top;
 const char *g_exe_path; char g_cmdline[1024] = "game.exe";
 uint64_t g_image_base;
