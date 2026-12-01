@@ -173,7 +173,7 @@ jobs:
           python3 - <<'PY'
           p = 'src/runtime/dxvk_proxy.c'
           s = open(p).read()
-          c = '  int is_gd = m->name[0] == \'G\' && !strcmp(m->name, "GetData") && ni >= 4;'
+          c = '  int is_gd = (mf & MF_GETDATA) && ni >= 4;'
           assert s.count(c) == 1, 'is_gd anchor not found in dxvk_proxy.c'
           s = s.replace(c, '  if (m->name[0] == \'P\' && !strcmp(m->name, "Present") && ni >= 2) iv[1] = 0;   /* release: no vsync wait */\n' + c)
           open(p, 'w').write(s)
