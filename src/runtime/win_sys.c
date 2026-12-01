@@ -35,6 +35,7 @@ static pthread_cond_t C = PTHREAD_COND_INITIALIZER;
 static uint32_t next_tid = 0x1000;
 static __thread uint32_t tl_tid;
 static uint32_t cur_tid(void) { if (!tl_tid) tl_tid = __atomic_add_fetch(&next_tid, 4, __ATOMIC_SEQ_CST); return tl_tid; }
+void aot_set_cur_tid(uint32_t t) { tl_tid = t; }
 
 static uint64_t h_of(Obj *o) { return H_BASE | ((uint64_t)o->gen << 16) | (uint64_t)(o - objs + 1); }
 static Obj *h_get(uint64_t h) {
