@@ -1380,7 +1380,21 @@ def emit_a64(rec, g, regions, owner, live_out, outdir, regions_per_file):
             if w <= 0 or acc >= 0.995 * tot: break
             hot.add(b[0].address); acc += w
         print('[pgo] %d of %d blocks are hot (99.5%% of the %d M executed instructions)' % (len(hot), len(allb), tot // 1000000))
-        hb = [b for b in allb if b[0].address in hot]; cb = [b for b in allb if b[0].address not in hot]
+        # Order hot blocks into contiguous fall-through/jmp traces (Pettis-Hansen style) so peep() drops fall-through branches and improves L1i locality.
+        hmap = {b[0].address: b for b in allb if b[0].address in hot}
+        horder = sorted(hmap.values(), key=lambda b: -heat.get(b[0].address, 0) * len(b))
+        hb = []; hseen = set()
+        for b0 in horder:
+            a = b0[0].address
+            if a in hseen: continue
+            while a in hmap and a not in hseen:
+                cur = hmap[a]; hb.append(cur); hseen.add(a)
+                last = cur[-1]; lm = last.mnemonic.split()[-1]; op0 = last.operands[0] if last.operands else None
+                if lm == 'jmp' and op0 is not None and op0.type == 2: a = op0.imm & 0xffffffff
+                elif lm not in ('jmp', 'ret', 'iret', 'iretd', 'iretq') and not (lm == 'call' and op0 is not None and op0.type == 2 and not native_elided(rec, op0.imm)):
+                    a = last.address + last.size
+                else: break
+        cb = [b for b in allb if b[0].address not in hot]
         groups = [(hb[i:i + 4000], False) for i in range(0, len(hb), 4000)] + [(cb[i:i + 4000], True) for i in range(0, len(cb), 4000)]
     else:
         per = max(1, sum(len(r) for r in regions[:regions_per_file]))
