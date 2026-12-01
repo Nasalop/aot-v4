@@ -512,7 +512,7 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
     hcall(o->host, slot, iv, ni, fv);
     return 0;
   }
-  uint8_t ar[1024]; size_t ap = 0; uint64_t iv[32]; float fv[4] = { 0 }; int ni = 0, nf = 0, np = 0; void *ot[8]; int nt = 0; Post post[8];
+  uint8_t ar[8192]; size_t ap = 0; uint64_t iv[32]; float fv[4] = { 0 }; int ni = 0, nf = 0, np = 0; void *ot[8]; int nt = 0; Post post[8];
   /* Anything other than Map/Unmap/non-mutating COM calls may make the host contents differ from the shadow. */
   if (!(mf & (MF_MAP | MF_UNMAP | MF_RO)))
     for (int i = 0; i < 4; i++) o->sh[i].sv_gen = 0;
