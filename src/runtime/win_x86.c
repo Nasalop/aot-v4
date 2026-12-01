@@ -161,7 +161,7 @@ uint64_t aot_x86_thunk(CPU *c, shim_fn fn, int pop, int fp) {
   uint64_t r = fn(c);
   aot_x86_gesp = prev_gesp;
   uint32_t ret = LD(uint32_t, esp);
-  r = aot_x86_alias_out(r); c->r[0] = (uint32_t)r; c->r[2] = (uint32_t)(r >> 32);
+  if (__builtin_expect(r > 0xffffffffu && r < 0xffff800000000000ULL, 0)) r = aot_x86_alias_out(r); c->r[0] = (uint32_t)r; c->r[2] = (uint32_t)(r >> 32);
   if (fp) FPUSH(c->x[0].g[0]);
   c->r[4] = (uint32_t)(esp + 4 + pop);
   return ret;
