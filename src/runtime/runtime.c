@@ -110,6 +110,12 @@ static void bind_thunks(uint8_t *img, const char *dll, uint32_t oft,
 #endif
       else if (!strcmp(nm, "InterlockedIncrement")) fk = 5;
       else if (!strcmp(nm, "InterlockedDecrement")) fk = 6;
+      else if (!strcmp(nm, "InterlockedExchange")) fk = 7;
+      else if (!strcmp(nm, "InterlockedExchangeAdd")) fk = 8;
+      else if (!strcmp(nm, "InterlockedCompareExchange")) fk = 9;
+#ifdef AOT_RELEASE
+      else if (!strcmp(nm, "TryEnterCriticalSection")) fk = 10;
+#endif
       aot_imp_kind[nthunks] = fk;
     }
     uint64_t address = THUNK_BASE + (uint64_t)nthunks * THUNK_SZ;
