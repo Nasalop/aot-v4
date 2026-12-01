@@ -434,14 +434,16 @@ static uint64_t px_call_inner(CPU *c, const PI *pi, int slot) {
      (copies into it, UpdateSubresource, GPU use), so the shadow stops being a usable mirror. */
   if (!(m->name[0] == 'M' && !strcmp(m->name, "Map")) && !(m->name[0] == 'U' && !strcmp(m->name, "Unmap")))
     for (int i = 0; i < 4; i++) o->sh[i].sv_gen = 0;
-  if ((m->name[0] == 'U' && !strcmp(m->name, "UpdateSubresource")) || (m->name[0] == 'C' && !strncmp(m->name, "Copy", 4)) || (m->name[0] == 'R' && !strcmp(m->name, "ResolveSubresource")))
-    g_sv_gen++;   /* O(1) invalidation for all shadows across other resources */
+  if ((m->name[0] == 'U' && !strcmp(m->name, "UpdateSubresource")) || (m->name[0] == 'C' && !strncmp(m->name, "Copy", 4)) || (m->name[0] == 'R' && !strcmp(m->name, "ResolveSubresource"))) {
+    PX *dst_px = A(1) ? px_of(A(1)) : NULL;
+    if (dst_px) for (int i = 0; i < 4; i++) dst_px->sh[i].sv_gen = 0;
+  }
 #define ALLOC(sz) ({ size_t _s = ((sz) + 15) & ~15u; if (ap + _s > sizeof ar) { fprintf(stderr, "[dxvk] %s::%s: argument too large for marshalling arena\n", pi->name, m->name); return E_NOTIMPL_; } void *_p = ar + ap; ap += _s; memset(_p, 0, _s); _p; })
   if (m->name[0] == 'U' && !strcmp(m->name, "Unmap")) {   /* flush a low-memory shadow back into the host mapping */
     uint32_t sub = m->n ? A(1) : 0;
     for (int i = 0; i < 4; i++) if (o->sh[i].g && o->sh[i].sub == sub) { Shadow *s = &o->sh[i];
       if (s->type != 1) { memcpy(s->h, s->g, s->sz); m_down += s->sz; }   /* READ maps wrote nothing back */
-      if (!s->spare && s->gcap <= (256u << 10)) { s->spare = s->g; s->spcap = s->gcap; } else { aot_gfree(s->g); s->sv_gen = 0; } s->g = NULL; m_n++; m_report(); break; }
+      if (!s->spare && s->gcap <= (4u << 20)) { s->spare = s->g; s->spcap = s->gcap; } else { aot_gfree(s->g); s->sv_gen = 0; } s->g = NULL; m_n++; m_report(); break; }
   }
   if (m->name[0] == 'C' && !strcmp(m->name, "CreateBuffer") && A(1) && LD(uint32_t, A(1)) == 0) {
     /* The game asks for a zero-size buffer (a shader without constant buffers); native D3D10 drivers tolerated this, DXVK rejects it. Give it the smallest valid buffer instead of a NULL the game does not check. */
